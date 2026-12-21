@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 import uuid
 from collections.abc import Generator
@@ -274,7 +275,35 @@ class BaseModel:
         elif role == MessageRole.TOOL_CALL.value:
             message_dict["role"] = "assistant"
         elif role == MessageRole.TOOL_RESPONSE.value:
-            message_dict["role"] = "tool"
+            # Memory does not thread per-call ids (one step can hold several
+            # parallel calls), and role:"tool" REQUIRES a matching tool_call_id
+            # per message — so observations travel as user turns. Callers who
+            # manage ids themselves can override via custom_role_conversions.
+            message_dict["role"] = "user"
+
+        # OpenAI-compatible APIs expect plain string content, not content
+        # blocks. (Non-text blocks — images — are not supported yet: M3.)
+        content = message_dict.get("content")
+        if isinstance(content, list):
+            message_dict["content"] = "\n".join(
+                block.get("text", "") for block in content if isinstance(block, dict)
+            )
+
+        # Native tool calls: arguments must be a JSON *string*, and providers
+        # reject unknown/null fields such as description.
+        tool_calls = message_dict.get("tool_calls")
+        if tool_calls:
+            normalized_calls = []
+            for call in tool_calls:
+                function = dict(call.get("function") or {})
+                arguments = function.get("arguments")
+                if not isinstance(arguments, str):
+                    function["arguments"] = json.dumps(arguments)
+                function.pop("description", None)
+                normalized_calls.append(
+                    {"id": call.get("id"), "type": call.get("type", "function"), "function": function}
+                )
+            message_dict["tool_calls"] = normalized_calls
 
         message_dict.pop("token_usage", None)
         return message_dict

@@ -256,9 +256,9 @@ The first milestone is a dependable single-agent runtime, not a full-featured au
 
 ## Roadmap
 
-- [ ] **M0 — Contracts and architecture:** define core schemas, module boundaries, and error model.
-- [ ] **M1 — Agent Core:** model adapter, message protocol, and bounded Agent Loop.
-- [ ] **M2 — Tool Runtime:** registry, schemas, dispatcher, executor, permissions, timeout handling.
+- [x] **M0 — Contracts and architecture:** define core schemas, module boundaries, and error model.
+- [x] **M1 — Agent Core:** model adapter, message protocol, and bounded Agent Loop.
+- [x] **M2 — Tool Runtime:** registry, schemas, dispatcher, executor, permissions, timeout handling.
 - [ ] **M3 — Context Engine:** context builder, token budgeting, tool-output handling, basic history trimming.
 - [ ] **M4 — State & Persistence:** session/run state, SQLite checkpoint, pause/resume semantics.
 - [ ] **M5 — Coding Agent:** workspace-aware file tools, code search, controlled shell, edit and test workflow.
@@ -271,7 +271,7 @@ The first milestone is a dependable single-agent runtime, not a full-featured au
 
 | Technology | Intended use |
 |---|---|
-| Python 3.12+ | Main language and async runtime |
+| Python 3.10+ (3.12 preferred) | Main language and async runtime |
 | `asyncio` | Asynchronous execution and concurrency control |
 | Pydantic | Input validation and structured schemas |
 | `httpx` | Async HTTP client for provider adapters |

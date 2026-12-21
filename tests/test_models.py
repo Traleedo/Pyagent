@@ -36,8 +36,12 @@ class TestPrepareCompletionKwargs:
             model="test-model",
         )
         roles = [m["role"] for m in kwargs["messages"]]
-        assert roles == ["system", "user", "assistant", "tool"]
+        # tool-response travels as a user turn: role "tool" would require a
+        # matching tool_call_id that memory does not thread through.
+        assert roles == ["system", "user", "assistant", "user"]
         assert kwargs["messages"][2]["tool_calls"][0]["function"]["name"] == "search"
+        # native tool-call arguments must be a JSON string for real providers
+        assert kwargs["messages"][2]["tool_calls"][0]["function"]["arguments"] == '{"query": "x"}'
 
     def test_custom_role_conversions(self):
         model = make_model()
@@ -120,3 +124,57 @@ class TestValidateResponseChoices:
             choices = ["ok"]
 
         _validate_response_choices(R())  # should not raise
+
+
+class TestProviderMessageConversion:
+    """OpenAI-protocol hardening of _convert_message_to_dict (M2.5).
+
+    Real endpoints 400 on: role "tool" without tool_call_id, list content
+    where a string is expected, and non-JSON-string tool-call arguments.
+    """
+
+    def test_tool_response_becomes_user_turn_with_string_content(self):
+        msg = ChatMessage(
+            role=MessageRole.TOOL_RESPONSE,
+            content=[{"type": "text", "text": "Observation:\n5"}],
+        )
+        converted = BaseModel._convert_message_to_dict(msg)
+        assert converted["role"] == "user"
+        assert converted["content"] == "Observation:\n5"  # string, not blocks
+
+    def test_content_blocks_flattened_to_string(self):
+        msg = ChatMessage(
+            role=MessageRole.USER,
+            content=[{"type": "text", "text": "a"}, {"type": "text", "text": "b"}],
+        )
+        converted = BaseModel._convert_message_to_dict(msg)
+        assert converted["content"] == "a\nb"
+
+    def test_native_tool_call_arguments_serialized_to_json_string(self):
+        msg = ChatMessage(
+            role=MessageRole.ASSISTANT,
+            content=None,
+            tool_calls=[
+                {"id": "c1", "type": "function",
+                 "function": {"name": "search", "arguments": {"query": "x"}}}
+            ],
+        )
+        converted = BaseModel._convert_message_to_dict(msg)
+        call = converted["tool_calls"][0]
+        assert call["id"] == "c1"
+        assert call["type"] == "function"
+        assert call["function"]["arguments"] == '{"query": "x"}'
+        assert "description" not in call["function"]  # providers reject null extras
+
+    def test_tool_call_text_message_becomes_assistant(self):
+        msg = ChatMessage(role=MessageRole.TOOL_CALL, content="Calling tools: [...]")
+        converted = BaseModel._convert_message_to_dict(msg)
+        assert converted["role"] == "assistant"
+        assert converted["content"] == "Calling tools: [...]"
+
+    def test_custom_role_conversion_takes_precedence(self):
+        msg = ChatMessage(role=MessageRole.TOOL_RESPONSE, content="r")
+        converted = BaseModel._convert_message_to_dict(
+            msg, custom_role_conversions={"tool-response": "tool"}
+        )
+        assert converted["role"] == "tool"  # escape hatch for callers that thread call ids
