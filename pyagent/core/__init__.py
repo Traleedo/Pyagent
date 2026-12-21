@@ -2,6 +2,7 @@ from .errors import (
     ModelBehaviorError,
     ModelError,
     ModelProviderError,
+    PermissionDeniedError,
     PyAgentError,
     RunControlError,
     ToolDefinitionError,
@@ -20,4 +21,5 @@ __all__ = [
     "ToolValidationError",
     "ToolExecutionError",
     "RunControlError",
+    "PermissionDeniedError",
 ]

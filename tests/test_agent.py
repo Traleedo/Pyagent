@@ -10,12 +10,13 @@ import pytest
 from pyagent.core.errors import (
     AgentError,
     AgentGenerationError,
+    AgentMaxStepsError,
     AgentParsingError,
     AgentToolCallError,
     AgentToolExecutionError,
 )
 from pyagent.core.monitor import TokenUsage
-from pyagent.memory.memory import ActionStep, PlanningStep, TaskStep
+from pyagent.memory.memory import ActionStep, FinalAnswerStep, PlanningStep, TaskStep
 from pyagent.model.models import BaseModel
 from pyagent.model.schema import ChatMessage, MessageRole
 from pyagent.runtime.agents import RunResult, ToolCallingAgent
@@ -289,3 +290,122 @@ class TestPlanning:
         planning_steps = [s for s in agent.memory.steps if isinstance(s, PlanningStep)]
         assert len(planning_steps) == 2
         assert model.calls == 4
+
+
+class TestStepCallbacks:
+    def test_list_callbacks_fire_for_each_action_step_with_agent(self):
+        seen = []
+
+        def cb(step, agent):
+            seen.append((type(step).__name__, agent.agent_name))
+
+        model = FakeModel(
+            [
+                tool_call_msg("calculator", {"a": 1, "b": 2}),
+                ChatMessage(role=MessageRole.ASSISTANT, content="done"),
+            ]
+        )
+        agent = ToolCallingAgent(tools=[DummyTool()], model=model, step_callbacks=[cb])
+        agent.run(task="callbacks")
+        # List-form callbacks attach to ActionStep only: one firing per loop step.
+        assert seen == [("ActionStep", "ToolCallingAgent"), ("ActionStep", "ToolCallingAgent")]
+
+    def test_dict_callbacks_dispatch_by_step_type(self):
+        events = []
+        model = FakeModel(
+            [
+                ChatMessage(role=MessageRole.ASSISTANT, content="my plan"),  # step 1 planning
+                tool_call_msg("calculator", {"a": 1, "b": 1}),  # step 1 action
+                ChatMessage(role=MessageRole.ASSISTANT, content="done"),  # step 2 action (final)
+            ]
+        )
+        agent = ToolCallingAgent(
+            tools=[DummyTool()],
+            model=model,
+            planning_interval=2,
+            step_callbacks={
+                ActionStep: lambda step: events.append("action"),
+                PlanningStep: lambda step: events.append("planning"),
+            },
+        )
+        agent.run(task="dispatch")
+        assert events == ["planning", "action", "action"]
+
+    def test_single_param_callback_observes_step_error(self):
+        errors = []
+
+        def cb(step):
+            if getattr(step, "error", None):
+                errors.append(type(step.error).__name__)
+
+        model = FakeModel(
+            [
+                tool_call_msg("explode", {}),
+                ChatMessage(role=MessageRole.ASSISTANT, content="recovered"),
+            ]
+        )
+        agent = ToolCallingAgent(tools=[ExplodingTool()], model=model, step_callbacks=[cb])
+        assert agent.run(task="errors visible") == "recovered"
+        assert errors == ["AgentToolExecutionError"]
+
+    def test_monitor_totals_updated_through_builtin_callback(self):
+        model = FakeModel(
+            [
+                tool_call_msg("calculator", {"a": 1, "b": 2}, token_usage=TokenUsage(4, 2)),
+                ChatMessage(role=MessageRole.ASSISTANT, content="3", token_usage=TokenUsage(2, 1)),
+            ]
+        )
+        agent = ToolCallingAgent(tools=[DummyTool()], model=model)
+        agent.run(task="tokens")
+        usage = agent.monitor.get_total_token_counts()
+        assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (6, 3, 9)
+
+
+class TestM1WrapUp:
+    """Regressions for the M1 wrap-up fixes."""
+
+    def test_full_steps_exclude_raw_and_survive_cyclic_provider_objects(self):
+        class Cyclic:
+            def __init__(self):
+                self.ref = self  # provider payloads can hold cycles (e.g. httpx clients)
+
+        model = FakeModel(
+            [
+                tool_call_msg("calculator", {"a": 1, "b": 2}),
+                ChatMessage(
+                    role=MessageRole.ASSISTANT,
+                    content="3",
+                    token_usage=TokenUsage(2, 1),
+                    raw=Cyclic(),
+                ),
+            ]
+        )
+        agent = ToolCallingAgent(tools=[DummyTool()], model=model)
+        result = agent.run(task="sum", return_full_result=True)
+
+        assert result.state == "success"
+        serialized = json.dumps(result.dict())
+        assert "raw" not in serialized
+
+    def test_max_steps_action_step_is_yielded_once_with_error_set(self):
+        model = FakeModel([tool_call_msg("calculator", {"a": 1, "b": 1})] * 2)
+        agent = ToolCallingAgent(tools=[DummyTool()], model=model, max_steps=2)
+        steps = list(agent.run(task="never finish", stream=True))
+
+        action_steps = [s for s in steps if isinstance(s, ActionStep)]
+        assert len(action_steps) == 2  # each step is yielded exactly once
+        assert isinstance(steps[-1], FinalAnswerStep)
+        # The max-steps error must be set before finalize, so callbacks/monitor see it.
+        assert isinstance(action_steps[-1].error, AgentMaxStepsError)
+
+    def test_positional_argument_to_no_input_tool_is_validation_error(self):
+        model = FakeModel(
+            [
+                tool_call_msg("explode", "boom"),
+                ChatMessage(role=MessageRole.ASSISTANT, content="recovered"),
+            ]
+        )
+        agent = ToolCallingAgent(tools=[ExplodingTool()], model=model)
+        assert agent.run(task="no args") == "recovered"
+        errors = [s.error for s in agent.memory.steps if getattr(s, "error", None)]
+        assert errors and isinstance(errors[0], AgentToolCallError)

@@ -39,46 +39,14 @@ from ..memory.memory import (
 )
 from ..model.models import BaseModel, agglomerate_stream_deltas
 from ..model.schema import ChatMessage, ChatMessageStreamDelta, MessageRole
-from ..tool.tool import Tool
-from ..utils import _get_json_schema_type, is_valid_name, parse_json_if_needed
+from ..tool import PermissionManager, Tool, ToolDispatcher, ToolExecutor, ToolRegistry, validate_tool_arguments
+from ..utils import is_valid_name, parse_json_if_needed
 from .schema import EMPTY_PROMPT_TEMPLATES, PromptTemplates
 
 if TYPE_CHECKING:
     import PIL
 
 YELLOW_HEX = "#FFD700"
-
-
-def validate_tool_arguments(tool: Tool, arguments: Any) -> None:
-
-    if isinstance(arguments, dict):
-        for key, value in arguments.items():
-            if key not in tool.inputs:
-                raise ValueError(f"Argument {key} is not in the tool's input schema")
-
-            actual_type = _get_json_schema_type(type(value))["type"]
-            expected_type = tool.inputs[key]["type"]
-            expected_type_is_nullable = tool.inputs[key].get("nullable", False)
-
-            # Type is valid if it matches, is "any", or is null for nullable parameters
-            if (
-                (actual_type != expected_type if isinstance(expected_type, str) else actual_type not in expected_type)
-                and expected_type != "any"
-                and not (actual_type == "null" and expected_type_is_nullable)
-            ):
-                if actual_type == "integer" and expected_type == "number":
-                    continue
-                raise TypeError(f"Argument {key} has type '{actual_type}' but should be '{tool.inputs[key]['type']}'")
-
-        for key, schema in tool.inputs.items():
-            key_is_nullable = schema.get("nullable", False)
-            if key not in arguments and not key_is_nullable:
-                raise ValueError(f"Argument {key} is required")
-        return None
-    else:
-        expected_type = list(tool.inputs.values())[0]["type"]
-        if _get_json_schema_type(type(arguments))["type"] != expected_type and not expected_type == "any":
-            raise TypeError(f"Argument has type '{type(arguments).__name__}' but should be '{expected_type}'")
 
 
 def populate_template(template: str, variables: dict[str, Any]) -> str:
@@ -165,6 +133,8 @@ class MultiStepAgent(ABC):
         provide_run_summary: bool = False,
         final_answer_checks: list[Callable] | None = None,
         return_full_result: bool = False,
+        tool_timeout: float | None = 30.0,
+        permission_manager: PermissionManager | None = None,
         logger: AgentLogger | None = None,
     ):
         self.agent_name = self.__class__.__name__
@@ -193,8 +163,11 @@ class MultiStepAgent(ABC):
         self.return_full_result = return_full_result
         self.instructions = instructions
         self._setup_managed_agents(managed_agents)
-        self._setup_tools(tools, add_base_tools)
+        # Validate names before registration: the ValueError for duplicates
+        # covers tools AND managed agents, and must fire before the registry
+        # would raise its own ToolDefinitionError.
         self._validate_tools_and_managed_agents(tools, managed_agents)
+        self._setup_tools(tools, add_base_tools)
 
         self.task: str | None = None
         self.memory = AgentMemory(self.system_prompt)
@@ -205,6 +178,15 @@ class MultiStepAgent(ABC):
             self.logger = logger
 
         self.monitor = Monitor(self.model, self.logger)
+        # Tool runtime (M2): registry -> dispatcher(permissions) -> executor.
+        self.permission_manager = permission_manager if permission_manager is not None else PermissionManager()
+        self.tool_executor = ToolExecutor(timeout=tool_timeout, logger=self.logger)
+        self.tool_dispatcher = ToolDispatcher(
+            registry=self.tool_registry,
+            permission_manager=self.permission_manager,
+            executor=self.tool_executor,
+            logger=self.logger,
+        )
         self._setup_step_callbacks(step_callbacks)
         self.stream_outputs = False
 
@@ -231,9 +213,13 @@ class MultiStepAgent(ABC):
                 agent.output_type = "string"
 
     def _setup_tools(self, tools: list[Tool], add_base_tools: bool) -> None:
-        self.tools = {tool.name: tool for tool in tools}
+        # The registry is the single tool store (M2); `self.tools` stays as its
+        # live view for prompt rendering and managed-agent wiring.
+        self.tool_registry = ToolRegistry()
+        self.tool_registry.register_tools(tools)
         if add_base_tools:
             pass
+        self.tools = self.tool_registry.tools
 
     def _validate_tools_and_managed_agents(self, tools: list[Tool], managed_agents: list | None) -> None:
         tool_and_managed_agent_names = [tool.name for tool in tools]
@@ -432,18 +418,24 @@ class MultiStepAgent(ABC):
                 # Other AgentError types are caused by the Model, so we should log them and iterate.
                 action_step.error = e
             finally:
+                # Flag budget exhaustion BEFORE finalizing so callbacks and the monitor
+                # observe it, and yield each action step exactly once.
+                if (
+                    not returned_final_answer
+                    and self.step_number == max_steps
+                    and action_step.error is None
+                ):
+                    action_step.error = AgentMaxStepsError(
+                        f"Max steps {max_steps} reached without a final answer.", self.logger
+                    )
                 self._finalize_step(action_step)
                 self.memory.steps.append(action_step)
                 yield action_step
                 self.step_number += 1
 
-        if not returned_final_answer and self.step_number == max_steps + 1:
-            if action_step.error is None:
-                action_step.error = AgentMaxStepsError(
-                    f"Max steps {max_steps} reached without a final answer.", self.logger
-                )
+        if not returned_final_answer:
+            # The loop only exits without a final answer when the step budget is exhausted.
             final_answer = self._handle_max_steps_reached(task)
-            yield action_step
         final_answer_step = FinalAnswerStep(final_answer)
         self._finalize_step(final_answer_step)
         yield final_answer_step
@@ -763,7 +755,7 @@ class ToolCallingAgent(MultiStepAgent):
                 Panel(Text(f"Calling tool: '{tool_name}' with arguments: {tool_arguments}")),
                 level=LogLevel.INFO,
             )
-            tool_call_result = self.execute_tool_call(tool_name, tool_arguments)
+            tool_call_result = self.execute_tool_call(tool_name, tool_arguments, call_id=tool_call.id)
         
             observation = str(tool_call_result).strip()
             self.logger.log(
@@ -808,45 +800,32 @@ class ToolCallingAgent(MultiStepAgent):
             memory_step.observations.rstrip("\n") if memory_step.observations else memory_step.observations
         )
 
-    def execute_tool_call(self, tool_name: str, arguments: dict[str, str] | str) -> Any:
+    def execute_tool_call(self, tool_name: str, arguments: dict[str, str] | str, call_id: str | None = None) -> Any:
+        """Route a model-requested tool call through the tool runtime (M2).
 
-        # Check if the tool exists
-        available_tools = {**self.tools, **self.managed_agents}
-        if tool_name not in available_tools:
-            raise AgentToolExecutionError(
-                f"Unknown tool {tool_name}, should be one of: {', '.join(available_tools)}.", self.logger
-            )
-
-        # Get the tool and substitute state variables in arguments
-        tool = available_tools[tool_name]
+        Managed agents keep the direct call path (formalized in the multi-agent
+        milestone); real tools go through ToolDispatcher: validate arguments,
+        check permissions, execute with timeout. Every failure comes back as a
+        normalized ToolResult whose error we raise into the loop's error model.
+        """
         arguments = self._substitute_state_variables(arguments)
-        is_managed_agent = tool_name in self.managed_agents
 
-        try:
-            validate_tool_arguments(tool, arguments)
-        except (ValueError, TypeError) as e:
-            raise AgentToolCallError(str(e), self.logger) from e
-        except Exception as e:
-            error_msg = f"Error executing tool '{tool_name}' with arguments {str(arguments)}: {type(e).__name__}: {e}"
-            raise AgentToolExecutionError(error_msg, self.logger) from e
-
-        try:
-            # Call tool with appropriate arguments
-            if isinstance(arguments, dict):
-                return tool(**arguments) if is_managed_agent else tool(**arguments, sanitize_inputs_outputs=True)
-            else:
-                return tool(arguments) if is_managed_agent else tool(arguments, sanitize_inputs_outputs=True)
-
-        except Exception as e:
-            # Handle execution errors
-            if is_managed_agent:
-                error_msg = (
+        if tool_name in self.managed_agents:
+            tool = self.managed_agents[tool_name]
+            try:
+                validate_tool_arguments(tool, arguments)
+            except (ValueError, TypeError) as e:
+                raise AgentToolCallError(str(e), self.logger) from e
+            try:
+                return tool(**arguments) if isinstance(arguments, dict) else tool(arguments)
+            except Exception as e:
+                raise AgentToolExecutionError(
                     f"Error executing request to team member '{tool_name}' with arguments {str(arguments)}: {e}\n"
-                    "Please try again or request to another team member"
-                )
-            else:
-                error_msg = (
-                    f"Error executing tool '{tool_name}' with arguments {str(arguments)}: {type(e).__name__}: {e}\n"
-                    "Please try again or use another tool"
-                )
-            raise AgentToolExecutionError(error_msg, self.logger) from e
+                    "Please try again or request to another team member",
+                    self.logger,
+                ) from e
+
+        result = self.tool_dispatcher.dispatch(tool_name, arguments, call_id=call_id or "")
+        if result.error is not None:
+            raise result.error
+        return result.output

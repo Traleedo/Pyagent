@@ -104,3 +104,12 @@ class AgentToolExecutionError(ToolError, AgentError):
 
 class AgentToolCallError(ToolValidationError, AgentError):
     """Errors raised when the model's tool call is invalid."""
+
+
+class PermissionDeniedError(ToolError, AgentError):
+    """A tool call was blocked by the permission policy (allow/deny/approval).
+
+    This is model-caused feedback, like other AgentErrors: the denial reason is
+    fed back to the model so it can pick a different approach, and the loop
+    keeps running (fail closed, not crash).
+    """

@@ -30,13 +30,6 @@ class MemoryStep:
             list[ChatMessage]: List of ChatMessages representing the MemoryStep.
         """
         raise NotImplementedError
-def get_dict_from_nested_dataclasses(obj, ignore_key=None):
-    def convert(obj):
-        if hasattr(obj, "__dataclass_fields__"):
-            return {k: convert(v) for k, v in asdict(obj).items() if k != ignore_key}
-        return obj
-
-    return convert(obj)
 @dataclass
 class ActionStep(MemoryStep):
     step_number: int
@@ -54,18 +47,21 @@ class ActionStep(MemoryStep):
     is_final_answer: bool = False
 
     def dict(self):
-        # We overwrite the method to parse the tool_calls and action_output manually
+        # We overwrite the method to parse the tool_calls and action_output manually.
+        # Messages go through ChatMessage.dict(), which is the only sanctioned
+        # serialization: it never includes `raw` (provider objects would break
+        # asdict/make_json_serializable, e.g. cyclic httpx clients).
         return {
             "step_number": self.step_number,
             "timing": self.timing.dict(),
             "model_input_messages": [
-                make_json_serializable(get_dict_from_nested_dataclasses(msg)) for msg in self.model_input_messages
+                make_json_serializable(msg.dict()) for msg in self.model_input_messages
             ]
             if self.model_input_messages
             else None,
             "tool_calls": [tc.dict() for tc in self.tool_calls] if self.tool_calls else [],
             "error": str(self.error) if self.error else None,
-            "model_output_message": make_json_serializable(get_dict_from_nested_dataclasses(self.model_output_message))
+            "model_output_message": make_json_serializable(self.model_output_message.dict())
             if self.model_output_message
             else None,
             "model_output": self.model_output,
@@ -150,11 +146,9 @@ class PlanningStep(MemoryStep):
     def dict(self):
         return {
             "model_input_messages": [
-                make_json_serializable(get_dict_from_nested_dataclasses(msg)) for msg in self.model_input_messages
+                make_json_serializable(msg.dict()) for msg in self.model_input_messages
             ],
-            "model_output_message": make_json_serializable(
-                get_dict_from_nested_dataclasses(self.model_output_message)
-            ),
+            "model_output_message": make_json_serializable(self.model_output_message.dict()),
             "plan": self.plan,
             "timing": self.timing.dict(),
             "token_usage": asdict(self.token_usage) if self.token_usage else None,
