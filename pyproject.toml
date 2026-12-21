@@ -8,7 +8,11 @@ version = "0.0.1"
 description = "A modular Python Agent Runtime & Framework"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "jinja2>=3.1",
+    "pyyaml>=6.0",
+    "rich>=13.0",
+]
 
 [project.optional-dependencies]
 openai = ["openai>=1.40"]

@@ -3,7 +3,7 @@ import json
 import pytest
 
 from pyagent.core.errors import ModelBehaviorError
-from pyagent.model.monitor import TokenUsage
+from pyagent.core.monitor import TokenUsage
 from pyagent.model.schema import ChatMessage, ChatMessageToolCall, MessageRole
 
 

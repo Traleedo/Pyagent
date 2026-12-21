@@ -1,9 +1,11 @@
 import json
+import keyword
+import random
 import re
 import time
-from typing import Callable,Any
+from enum import Enum
 from logging import Logger
-import random
+from typing import Any, Callable
 def parse_json_blob(json_blob: str) -> tuple[dict[str, str], str]:
     "Extracts the JSON blob from the input and returns the JSON data and the rest of the input."
     try:
@@ -34,7 +36,37 @@ def parse_json_if_needed(arguments: str | dict) -> str | dict:
             return json.loads(arguments)
         except Exception:
             return arguments
-
+        
+def make_json_serializable(obj: Any) -> Any:
+    """Recursive function to make objects JSON serializable"""
+    if obj is None:
+        return None
+    elif isinstance(obj, (str, int, float, bool)):
+        # Try to parse string as JSON if it looks like a JSON object/array
+        if isinstance(obj, str):
+            try:
+                if (obj.startswith("{") and obj.endswith("}")) or (obj.startswith("[") and obj.endswith("]")):
+                    parsed = json.loads(obj)
+                    return make_json_serializable(parsed)
+            except json.JSONDecodeError:
+                pass
+        return obj
+    elif isinstance(obj, (list, tuple)):
+        return [make_json_serializable(item) for item in obj]
+    elif isinstance(obj, dict):
+        return {str(k): make_json_serializable(v) for k, v in obj.items()}
+    elif isinstance(obj, Enum):
+        # Enum members must be unwrapped to their value BEFORE the __dict__ branch:
+        # vars(member) contains __objclass__, which points back to the enum class
+        # whose __dict__ contains the members again -> infinite recursion.
+        return make_json_serializable(obj.value)
+    elif hasattr(obj, "__dict__"):
+        # For custom objects, convert their __dict__ to a serializable format
+        return {"_type": obj.__class__.__name__, **{k: make_json_serializable(v) for k, v in obj.__dict__.items()}}
+    else:
+        # For any other type, convert to string
+        return str(obj)
+    
 class RateLimiter:
     """Simple rate limiter to control the number of requests per minute."""
     def __init__(self, requests_per_minute: float | None = None):
@@ -132,3 +164,50 @@ class Retrying:
                 # Sleep before next attempt
                 if delay > 0:
                     time.sleep(delay)
+
+def sanitize_for_rich(value) -> str:
+    
+    if value is None:
+        s = ""
+    elif isinstance(value, str):
+        s = value
+    elif isinstance(value, (bytes, bytearray, memoryview)):
+        s = bytes(value).decode("utf-8", errors="replace")
+    else:
+        s = str(value)
+
+    out: list[str] = []
+    for ch in s:
+        code = ord(ch)
+        if ch in ("\n", "\t", "\r"):
+            out.append(ch)
+        elif code < 32 or code == 127:
+            out.append(f"\\x{code:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def is_valid_name(name: str) -> bool:
+    return name.isidentifier() and not keyword.iskeyword(name) if isinstance(name, str) else False
+
+def _get_json_schema_type(python_type) -> dict:
+    """Map a Python type to its JSON-schema type equivalent (for tool argument validation)."""
+    python_type_str = str(python_type)
+    if python_type_str in ("<class 'str'>", "<enum 'str'>"):
+        json_schema_type = "string"
+    elif "list" in python_type_str or "tuple" in python_type_str:
+        json_schema_type = "array"
+    elif "dict" in python_type_str:
+        json_schema_type = "object"
+    elif "bool" in python_type_str:
+        json_schema_type = "boolean"
+    elif "int" in python_type_str:
+        json_schema_type = "integer"
+    elif "float" in python_type_str:
+        json_schema_type = "number"
+    elif "Image" in python_type_str:
+        json_schema_type = "image"
+    else:
+        json_schema_type = "any"
+    return {"type": json_schema_type}

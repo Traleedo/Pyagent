@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import Any
 
-from .monitor import TokenUsage
+from ..core.monitor import TokenUsage
 
 
 @dataclass

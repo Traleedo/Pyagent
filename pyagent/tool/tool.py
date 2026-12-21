@@ -1,9 +1,10 @@
-import logging
-from abc import ABC, abstractmethod
-from typing import Any,get_type_hints, Callable
-import keyword
 import inspect
+import keyword
+import logging
+import textwrap
+from abc import ABC, abstractmethod
 from functools import wraps
+from typing import Any
 
 from ..core.errors import ToolDefinitionError, ToolExecutionError
 
@@ -61,6 +62,8 @@ class Tool(BaseTool):
     def __call__(self, *args, **kwargs):
         if not self.is_initialized:
             self.set_up()
+        # Accepted for smolagents-compat call sites; input sanitization is not implemented yet.
+        kwargs.pop("sanitize_inputs_outputs", None)
         logger.debug(f"Calling tool '{self.name}' with args={args} kwargs={kwargs}")
         try:
             outputs = self.forward(*args, **kwargs)
@@ -72,6 +75,22 @@ class Tool(BaseTool):
 
     def set_up(self):
         self.is_initialized = True
+
+    def to_tool_calling_prompt(self) -> str:
+        """Compact prompt block describing this tool, used to render system prompts."""
+        description = textwrap.dedent(self.description or "").strip()
+        args = [
+            f"    - {name}: {spec['type']}{' (optional)' if spec.get('optional') or spec.get('nullable') else ''} — {spec.get('description', '')}"
+            for name, spec in self.inputs.items()
+        ]
+        lines = [f"- {self.name}: {description}"]
+        if args:
+            lines.append("    Takes inputs:")
+            lines.extend(args)
+        else:
+            lines.append("    Takes no inputs.")
+        lines.append(f"    Returns an output of type: {self.output_type}")
+        return "\n".join(lines)
 
     def validate_arguments(self):
         required_attributes = {
