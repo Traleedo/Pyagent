@@ -113,3 +113,6 @@ class PermissionDeniedError(ToolError, AgentError):
     fed back to the model so it can pick a different approach, and the loop
     keeps running (fail closed, not crash).
     """
+
+class NoCondensationAvailableException(AgentError):
+    """No Condensation Available"""

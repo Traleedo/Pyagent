@@ -10,13 +10,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Generator, Literal, Type
 
 import yaml
-from jinja2 import StrictUndefined, Template
 from rich.live import Live
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.rule import Rule
 from rich.text import Text
 
+from ..context import CondenserBase, View, view_to_messages
 from ..core.errors import (
     AgentError,
     AgentExecutionError,
@@ -40,7 +40,7 @@ from ..memory.memory import (
 from ..model.models import BaseModel, agglomerate_stream_deltas
 from ..model.schema import ChatMessage, ChatMessageStreamDelta, MessageRole
 from ..tool import PermissionManager, Tool, ToolDispatcher, ToolExecutor, ToolRegistry, validate_tool_arguments
-from ..utils import is_valid_name, parse_json_if_needed
+from ..utils import is_valid_name, parse_json_if_needed, populate_template
 from .schema import EMPTY_PROMPT_TEMPLATES, PromptTemplates
 
 if TYPE_CHECKING:
@@ -48,13 +48,6 @@ if TYPE_CHECKING:
 
 YELLOW_HEX = "#FFD700"
 
-
-def populate_template(template: str, variables: dict[str, Any]) -> str:
-    compiled_template = Template(template, undefined=StrictUndefined)
-    try:
-        return compiled_template.render(**variables)
-    except Exception as e:
-        raise Exception(f"Error during jinja template rendering: {type(e).__name__}: {e}")
 
 @dataclass
 class ToolCall:
@@ -135,6 +128,7 @@ class MultiStepAgent(ABC):
         return_full_result: bool = False,
         tool_timeout: float | None = 30.0,
         permission_manager: PermissionManager | None = None,
+        condenser: CondenserBase | None = None,
         logger: AgentLogger | None = None,
     ):
         self.agent_name = self.__class__.__name__
@@ -171,6 +165,12 @@ class MultiStepAgent(ABC):
 
         self.task: str | None = None
         self.memory = AgentMemory(self.system_prompt)
+
+        # Context engine (M3): the model sees the (possibly condensed) rolling
+        # view, never raw memory. Without a condenser the view == full history.
+        self.condenser = condenser
+        self.context_view = View()
+        self._viewed_step_count = 0
 
         if logger is None:
             self.logger = AgentLogger(level=verbosity_level)
@@ -298,6 +298,8 @@ class MultiStepAgent(ABC):
         if reset:
             self.memory.reset()
             self.monitor.reset()
+            self.context_view = View()
+            self._viewed_step_count = 0
 
         self.logger.log_task(
             content=self.task.strip(),
@@ -499,9 +501,22 @@ class MultiStepAgent(ABC):
     ) -> list[ChatMessage]:
 
         messages = self.memory.system_prompt.to_messages(summary_mode=summary_mode)
-        for memory_step in self.memory.steps:
-            messages.extend(memory_step.to_messages(summary_mode=summary_mode))
+        if self.condenser is not None:
+            # M3: render the rolling (possibly condensed) view.
+            self._refresh_context_view()
+            messages.extend(view_to_messages(self.context_view, summary_mode=summary_mode))
+        else:
+            for memory_step in self.memory.steps:
+                messages.extend(memory_step.to_messages(summary_mode=summary_mode))
         return messages
+
+    def _refresh_context_view(self) -> None:
+        """Pull newly appended memory steps into the rolling context view, then
+        let the condenser shrink it if a threshold is exceeded."""
+        new_steps = self.memory.steps[self._viewed_step_count :]
+        self._viewed_step_count = len(self.memory.steps)
+        self.context_view.steps.extend(new_steps)
+        self.context_view = self.condenser.condense(self.context_view, agent_llm=self.model)
     
     def _generate_planning_step(self, task, is_first_step: bool, step: int)-> Generator[ChatMessageStreamDelta | PlanningStep]:
         start_time = time.time()

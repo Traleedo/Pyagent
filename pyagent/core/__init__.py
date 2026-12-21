@@ -2,6 +2,7 @@ from .errors import (
     ModelBehaviorError,
     ModelError,
     ModelProviderError,
+    NoCondensationAvailableException,
     PermissionDeniedError,
     PyAgentError,
     RunControlError,
@@ -22,4 +23,5 @@ __all__ = [
     "ToolExecutionError",
     "RunControlError",
     "PermissionDeniedError",
+    "NoCondensationAvailableException",
 ]

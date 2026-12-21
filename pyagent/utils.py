@@ -6,6 +6,8 @@ import time
 from enum import Enum
 from logging import Logger
 from typing import Any, Callable
+
+from jinja2 import StrictUndefined, Template
 def parse_json_blob(json_blob: str) -> tuple[dict[str, str], str]:
     "Extracts the JSON blob from the input and returns the JSON data and the rest of the input."
     try:
@@ -190,6 +192,16 @@ def sanitize_for_rich(value) -> str:
 
 def is_valid_name(name: str) -> bool:
     return name.isidentifier() and not keyword.iskeyword(name) if isinstance(name, str) else False
+
+
+def populate_template(template: str, variables: dict[str, Any]) -> str:
+    """Render a jinja template with strict variables (moved from runtime in M3:
+    both the runtime and the context engine render prompt templates)."""
+    compiled_template = Template(template, undefined=StrictUndefined)
+    try:
+        return compiled_template.render(**variables)
+    except Exception as e:
+        raise Exception(f"Error during jinja template rendering: {type(e).__name__}: {e}")
 
 def _get_json_schema_type(python_type) -> dict:
     """Map a Python type to its JSON-schema type equivalent (for tool argument validation)."""
