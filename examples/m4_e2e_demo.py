@@ -58,7 +58,8 @@ def make_model():
 
 
 def build_store(db_path):
-    store = CheckpointStore(sqlite3.connect(db_path))
+    # check_same_thread=False: tool calls may checkpoint from worker threads.
+    store = CheckpointStore(sqlite3.connect(db_path, check_same_thread=False))
     store.set_up()
     return store
 

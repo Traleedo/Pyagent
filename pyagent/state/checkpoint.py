@@ -56,9 +56,11 @@ def _from_dict(cls, data: dict | None):
 class CheckpointStore:
     """SQLite persistence for sessions / runs / steps / tool executions.
 
-    Single-connection + lock: SQLite handles one writer at a time anyway, and
-    the agent loop may checkpoint from worker threads (parallel tool calls).
-    Concurrency across processes relies on WAL + busy_timeout.
+    Single-connection + lock: the connection MUST be created with
+    ``sqlite3.connect(..., check_same_thread=False)`` because parallel tool
+    calls checkpoint from worker threads; the store's lock serializes every
+    access so the shared connection stays consistent. Concurrency across
+    processes relies on WAL + busy_timeout.
     """
 
     def __init__(self, conn: sqlite3.Connection):

@@ -49,7 +49,9 @@ def main(argv: list[str] | None = None) -> int:
     workspace = Path(args.workspace).resolve()
     db_path = Path(args.db) if args.db else workspace / ".pyagent" / "checkpoints.db"
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    store = CheckpointStore(sqlite3.connect(str(db_path)))
+    # check_same_thread=False: parallel tool calls checkpoint from worker
+    # threads; CheckpointStore's lock serializes every access.
+    store = CheckpointStore(sqlite3.connect(str(db_path), check_same_thread=False))
     store.set_up()
 
     if args.list_runs:

@@ -170,6 +170,16 @@ class TestValidateToolArguments:
     def test_no_input_tool_accepts_empty_dict(self):
         validate_tool_arguments(NoArg(), {})  # must not raise
 
+    def test_optional_argument_may_be_omitted(self):
+        """Regression (real-model run): the schema marks optional inputs as
+        non-required, so omitting them MUST pass validation — validation and
+        schema generation share one definition of "optional"."""
+        validate_tool_arguments(SearchTool(), {"query": "x"})  # limit omitted
+
+    def test_optional_still_validated_when_present(self):
+        with pytest.raises(TypeError):
+            validate_tool_arguments(SearchTool(), {"query": "x", "limit": "many"})
+
 
 class TestPermissionManager:
     def test_default_allows(self):

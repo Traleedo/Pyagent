@@ -221,3 +221,37 @@ class TestSessionContinuity:
         assert agent.run(task="no store") == "done"
         assert agent.current_run_id is None
         assert len(store.list()) == 0
+
+
+class TestParallelCallsWithCheckpoint:
+    def test_multi_call_message_checkpoints_from_worker_threads(self, store):
+        """Regression (real-model run): ONE message with MULTIPLE tool calls
+        executes on ThreadPoolExecutor workers — the checkpoint writes happen
+        off the main thread. With a check_same_thread=False connection this
+        must survive; the run finishes and every call lands in the table."""
+        import sqlite3
+
+        from pyagent.state import CheckpointStore
+
+        conn = sqlite3.connect(":memory:", check_same_thread=False)
+        thread_safe_store = CheckpointStore(conn)
+        thread_safe_store.set_up()
+        try:
+            msg = ChatMessage(
+                role=MessageRole.ASSISTANT,
+                content=None,
+                tool_calls=[
+                    {"id": "p1", "type": "function", "function": {"name": "calculator", "arguments": {"a": 1, "b": 2}}},
+                    {"id": "p2", "type": "function", "function": {"name": "calculator", "arguments": {"a": 10, "b": 20}}},
+                ],
+            )
+            model = FakeModel([msg, ChatMessage(role=MessageRole.ASSISTANT, content="3 and 30")])
+            agent = ToolCallingAgent(tools=[Adder()], model=model, checkpoint_store=thread_safe_store)
+            assert agent.run(task="parallel adds") == "3 and 30"
+
+            execs = {e.call_id: e for e in thread_safe_store.load_tool_executions(agent.current_run_id)}
+            assert execs["p1"].result.output == 3
+            assert execs["p2"].result.output == 30
+            assert all(e.status is ToolExecutionStatus.SUCCEEDED for e in execs.values())
+        finally:
+            thread_safe_store.close()

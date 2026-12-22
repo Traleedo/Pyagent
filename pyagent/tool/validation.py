@@ -33,8 +33,12 @@ def validate_tool_arguments(tool: Tool, arguments: Any) -> None:
                 raise TypeError(f"Argument {key} has type '{actual_type}' but should be '{tool.inputs[key]['type']}'")
 
         for key, schema in tool.inputs.items():
-            key_is_nullable = schema.get("nullable", False)
-            if key not in arguments and not key_is_nullable:
+            # "Not required" = optional OR nullable — MUST match the schema
+            # generators (tool_to_schema / _convert_tool_to_schema), which
+            # treat both flags as "excluded from required". Otherwise the
+            # model is told an arg is optional, omits it, and gets rejected.
+            key_is_optional = schema.get("nullable", False) or schema.get("optional", False)
+            if key not in arguments and not key_is_optional:
                 raise ValueError(f"Argument {key} is required")
         return None
     else:
