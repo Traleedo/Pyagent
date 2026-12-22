@@ -219,9 +219,87 @@ class TestCodingLoopEndToEnd:
         # File edit from before the pause is durable.
         assert (workspace / "src" / "added.py").read_text(encoding="utf-8").startswith("STATUS")
 
-        model2 = FakeModel([ChatMessage(role=MessageRole.ASSISTANT, content="resumed and done")])
+        model2 = FakeModel(
+            [
+                # Resume does NOT exempt the gates: files were mutated and the
+                # pre-pause shell attempt timed out, so the model must run a
+                # fresh verification before its final answer is accepted.
+                tool_call_msg("shell", {"command": f'"{sys.executable}" -c "print(\'verified\')"'}, call_id="c9"),
+                ChatMessage(role=MessageRole.ASSISTANT, content="resumed and done"),
+            ]
+        )
         agent2 = build_coding_agent(workspace, model2, checkpoint_store=store)
         output = agent2.resume(paused_id)
         assert output == "resumed and done"
+        # The verification the resumed model ran is persisted on its own run row.
+        resumed_execs = store.load_tool_executions(agent2.current_run_id)
+        assert any(e.tool_name == "shell" and e.status.value == "succeeded" for e in resumed_execs)
         assert store.get(paused_id).status is RunStatus.PAUSED
         assert store.get(agent2.current_run_id).status is RunStatus.SUCCESS
+
+
+class TestStrictCompletion:
+    """Final-answer quality gates: plans are not answers, edits need verification."""
+
+    def test_intent_reply_is_bounced_then_recovered(self, workspace, store):
+        from applications.coding_agent.agent import default_final_answer_checks
+
+        model = FakeModel(
+            [
+                ChatMessage(role=MessageRole.ASSISTANT, content="现在我会让每个公开函数都在入口处统一校验输入。"),
+                ChatMessage(role=MessageRole.ASSISTANT, content="任务完成：所有函数已加入口校验。"),
+            ]
+        )
+        agent = build_coding_agent(
+            workspace, model, checkpoint_store=store, final_answer_checks=default_final_answer_checks()
+        )
+        # No files were mutated, so only the intent gate fires; the loop survives.
+        assert agent.run(task="add validation") == "任务完成：所有函数已加入口校验。"
+        errors = [s.error for s in agent.memory.steps if getattr(s, "error", None)]
+        assert errors and "PLAN for next actions" in str(errors[0])
+        assert model.calls == 2
+
+    def test_edit_without_verification_is_bounced_until_shell_runs(self, workspace, store):
+        from applications.coding_agent.agent import default_final_answer_checks
+
+        model = FakeModel(
+            [
+                tool_call_msg("write_file", {"path": "a.txt", "content": "data"}, call_id="c1"),
+                ChatMessage(role=MessageRole.ASSISTANT, content="任务完成。"),  # no shell yet -> bounced
+                tool_call_msg("shell", {"command": f'"{sys.executable}" -c "print(\'ok\')"'}, call_id="c2"),
+                ChatMessage(role=MessageRole.ASSISTANT, content="已完成并验证。"),
+            ]
+        )
+        agent = build_coding_agent(
+            workspace, model, checkpoint_store=store, final_answer_checks=default_final_answer_checks()
+        )
+        assert agent.run(task="write a.txt and verify") == "已完成并验证。"
+        errors = [str(s.error) for s in agent.memory.steps if getattr(s, "error", None)]
+        assert any("never ran a verification" in e for e in errors)
+
+    def test_verified_run_passes_gates_immediately(self, workspace, store):
+        from applications.coding_agent.agent import default_final_answer_checks
+
+        model = FakeModel(
+            [
+                tool_call_msg("write_file", {"path": "b.txt", "content": "data"}, call_id="c1"),
+                tool_call_msg("shell", {"command": f'"{sys.executable}" -c "print(\'tests pass\')"'}, call_id="c2"),
+                ChatMessage(role=MessageRole.ASSISTANT, content="Written and verified."),
+            ]
+        )
+        agent = build_coding_agent(
+            workspace, model, checkpoint_store=store, final_answer_checks=default_final_answer_checks()
+        )
+        assert agent.run(task="write b.txt and verify") == "Written and verified."
+        bounce_errors = [str(s.error) for s in agent.memory.steps if getattr(s, "error", None)]
+        assert not any("verification" in e for e in bounce_errors)
+
+    def test_strict_completion_false_disables_gates(self, workspace, store):
+        model = FakeModel(
+            [
+                tool_call_msg("write_file", {"path": "c.txt", "content": "data"}, call_id="c1"),
+                ChatMessage(role=MessageRole.ASSISTANT, content="我会继续，但现在先结束。"),
+            ]
+        )
+        agent = build_coding_agent(workspace, model, checkpoint_store=store, strict_completion=False)
+        assert agent.run(task="unrestricted") == "我会继续，但现在先结束。"

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from pyagent.context import CondenserBase, MaskingCondenser
+from pyagent.context.tokens import content_text
 from pyagent.core.monitor import AgentLogger, LogLevel
 from pyagent.model.models import BaseModel
 from pyagent.runtime.agents import ToolCallingAgent
@@ -46,6 +48,10 @@ Working rules:
 5. NEVER reply with an empty message. If the task is not finished, call the
    next tool; only end the run with a substantive final summary: what you
    changed, what you verified, and anything left unfinished.
+6. Do NOT narrate future work ("I will now...", "接下来我会..."). Announcing a
+   plan instead of acting ends the run prematurely — replies that only
+   describe what you INTEND to do are rejected. Act via tool calls, then
+   summarize what you ACTUALLY did.
 {%- if custom_instructions %}
 
 Additional instructions from the operator:
@@ -87,6 +93,8 @@ def build_coding_agent(
     tool_timeout: float = 60.0,
     allow_shell: bool = True,
     instructions: str | None = None,
+    strict_completion: bool = True,
+    final_answer_checks: list | None = None,
     verbosity_level: LogLevel = LogLevel.INFO,
     logger: AgentLogger | None = None,
 ) -> ToolCallingAgent:
@@ -96,6 +104,11 @@ def build_coding_agent(
     wired through M2's PermissionManager — ``allow_shell=False`` installs a
     DENY rule so requests come back to the model as permission feedback
     instead of executing.
+
+    Final-answer quality gates: ``strict_completion=True`` (default) attaches
+    the built-in gates; ``final_answer_checks`` overrides them with a custom
+    list; both disabled (strict_completion=False, no override) means any
+    no-tool-call reply terminates the run unchecked.
     """
     sandbox = WorkspaceSandbox(workspace)
 
@@ -115,6 +128,9 @@ def build_coding_agent(
     if not allow_shell:
         permission_manager.deny("shell")
 
+    if final_answer_checks is None:
+        final_answer_checks = default_final_answer_checks() if strict_completion else None
+
     return ToolCallingAgent(
         tools=tools,
         model=model,
@@ -127,6 +143,7 @@ def build_coding_agent(
         token_budget=token_budget,
         checkpoint_store=checkpoint_store,
         session_id=session_id,
+        final_answer_checks=final_answer_checks,
         verbosity_level=verbosity_level,
         logger=logger,
     )
@@ -137,4 +154,68 @@ def default_condenser():
     return MaskingCondenser(keep_recent=3)
 
 
-__all__ = ["build_coding_agent", "coding_prompt_templates", "default_condenser"]
+# ---------------------------------------------------------------------------
+# Final-answer quality gates (M1 final_answer_checks, applied to the coding
+# domain). Plan B treats any no-tool-call reply as termination — these checks
+# reject replies that LOOK terminal but are not, bouncing the model back to
+# work via the standard error-feedback channel.
+# ---------------------------------------------------------------------------
+
+#: Future-tense / narration openers: the reply announces work instead of doing it.
+_INTENT_PATTERN = re.compile(
+    r"(我会|我将|我会先|接下来我|现在我会|现在让我|现在我来|让我来|让我先|让我检查|下一步我"
+    r"|i\s*(will|am going to)|i'll|let me|next,? i\s*(will|'ll))",
+    re.IGNORECASE,
+)
+
+#: Tools that change the workspace; using them obligates verification.
+_MUTATING_TOOL_NAMES = {"edit_file", "write_file"}
+
+
+def _final_answer_not_a_plan(final_answer, memory, agent) -> bool:
+    """Reject replies that announce future work instead of reporting results."""
+    text = final_answer if isinstance(final_answer, str) else content_text(final_answer)
+    head = text.strip()[:160]
+    if _INTENT_PATTERN.search(head):
+        raise AssertionError(
+            "This reply reads like a PLAN for next actions, not a final answer. "
+            "If those actions are needed, perform them now with tool calls; only "
+            "send the final summary once the work is actually done and verified."
+        )
+    return True
+
+
+def _changes_must_be_verified(final_answer, memory, agent) -> bool:
+    """Reject completion while files were modified but never verified via shell."""
+    mutated = False
+    verified = False
+    for step in getattr(memory, "steps", []):
+        calls = getattr(step, "tool_calls", None) or []
+        names = {getattr(tc, "name", None) for tc in calls}
+        if names & _MUTATING_TOOL_NAMES:
+            mutated = True
+        if "shell" in names and not getattr(step, "error", None):
+            verified = True
+    if mutated and not verified:
+        raise AssertionError(
+            "You modified files with write_file/edit_file but never ran a "
+            "verification command with the shell tool. Run the relevant tests "
+            "or commands first, then reply with the summary INCLUDING the "
+            "verification result."
+        )
+    return True
+
+
+def default_final_answer_checks() -> list:
+    """Quality gates applied to every would-be final answer (strict mode)."""
+    return [_final_answer_not_a_plan, _changes_must_be_verified]
+
+
+__all__ = [
+    "build_coding_agent",
+    "coding_prompt_templates",
+    "default_condenser",
+    "default_final_answer_checks",
+    "_final_answer_not_a_plan",
+    "_changes_must_be_verified",
+]
