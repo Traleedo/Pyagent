@@ -16,8 +16,8 @@ from pyagent.runtime.agents import ToolCallingAgent
 from pyagent.tool import PermissionManager, Tool
 
 
-class Calculator(Tool):
-    name = "calculator"
+class Adder(Tool):
+    name = "adder"
     description = "Adds two integers. Use this for any arithmetic the task requires."
     inputs = {
         "a": {"type": "integer", "description": "First number."},
@@ -47,9 +47,9 @@ def main() -> None:
 
     print("=== Round 2: permission denial fed back to the model ===")
     permissions = PermissionManager()
-    permissions.deny("calculator")
+    permissions.deny("adder")
     agent = ToolCallingAgent(
-        tools=[Calculator()], model=model, permission_manager=permissions, max_steps=6
+        tools=[Adder()], model=model, permission_manager=permissions, max_steps=6
     )
     output = agent.run(task="请务必先调用 calculator 工具计算 2 + 3，再用一句话报告结果。")
     print(f"\n>>> final answer: {output}")
@@ -57,3 +57,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+n()

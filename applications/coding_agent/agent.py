@@ -40,10 +40,12 @@ Working rules:
    unique old_str (copy indentation as-is). Use write_file only for new files.
 2. Locate code with glob/grep before reading large directories.
 3. Verify your changes: run the project's tests with the shell tool when a test
-   command is discoverable (e.g. `python -m pytest tests -q`).
+   command is discoverable (e.g. `python -m pytest tests -q`). A change is NOT
+   done until tests (or an explicit manual verification) have run.
 4. Paths in tool calls are relative to the workspace root, forward slashes.
-5. When the task is complete, reply with a short final summary (no tool call):
-   what you changed, what you verified, and anything left unfinished.
+5. NEVER reply with an empty message. If the task is not finished, call the
+   next tool; only end the run with a substantive final summary: what you
+   changed, what you verified, and anything left unfinished.
 {%- if custom_instructions %}
 
 Additional instructions from the operator:

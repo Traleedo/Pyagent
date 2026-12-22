@@ -18,7 +18,7 @@ from pathlib import Path
 from .tool import Tool
 
 #: Directories never searched by grep/glob.
-SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules", ".pytest_cache"}
+SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache", ".pyagent"}
 #: Files larger than this are skipped by grep (binary/bulk guard).
 GREP_MAX_FILE_BYTES = 1_000_000
 #: Result caps: bounded observations at the SOURCE, per M3's lesson.

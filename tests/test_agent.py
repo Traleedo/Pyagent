@@ -197,10 +197,14 @@ class TestModelErrors:
         with pytest.raises(AgentGenerationError, match="provider down"):
             agent.run(task="boom")
 
-    def test_empty_response_is_parsing_error_then_recovers(self):
+    @pytest.mark.parametrize("empty_content", [None, "", "   \n  "])
+    def test_empty_reply_is_parsing_error_then_recovers(self, empty_content):
+        """Regression (real-model run): a whitespace-only reply used to be
+        accepted as Plan B termination, killing the run mid-task. Empty means
+        parsing error → fed back → model retries."""
         model = FakeModel(
             [
-                ChatMessage(role=MessageRole.ASSISTANT, content=None),  # neither content nor tool calls
+                ChatMessage(role=MessageRole.ASSISTANT, content=empty_content),
                 ChatMessage(role=MessageRole.ASSISTANT, content="recovered"),
             ]
         )
@@ -208,6 +212,7 @@ class TestModelErrors:
         assert agent.run(task="silent model") == "recovered"
         errors = [s.error for s in agent.memory.steps if getattr(s, "error", None)]
         assert errors and isinstance(errors[0], AgentParsingError)
+        assert "empty reply" in str(errors[0])
         assert model.calls == 2
 
 

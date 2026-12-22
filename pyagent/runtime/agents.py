@@ -17,7 +17,7 @@ from rich.panel import Panel
 from rich.rule import Rule
 from rich.text import Text
 
-from ..context import CondenserBase, ContextBuilder, ObservationTrimmer, TokenBudget
+from ..context import CondenserBase, ContextBuilder, ObservationTrimmer, TokenBudget, content_text
 from ..context.base import View
 from ..core.errors import (
     AgentError,
@@ -976,10 +976,16 @@ class ToolCallingAgent(MultiStepAgent):
             for output in self.process_tool_calls(chat_message, memory_step):
                 yield output
         else:
-            # Plan B termination: a reply without tool calls IS the final answer.
-            if chat_message.content is None:
+            # Plan B termination: a reply without tool calls IS the final answer —
+            # but ONLY a substantive one. An empty reply (None / "" / whitespace,
+            # or content blocks with no text) is a parsing error: bounce it back
+            # to the model instead of terminating the run mid-task.
+            reply = content_text(chat_message.content).strip()
+            if not reply:
                 raise AgentParsingError(
-                    "Model returned neither tool calls nor content, cannot terminate the run.", self.logger
+                    "Model returned an empty reply. Either call a tool to continue "
+                    "working, or provide a substantive final answer.",
+                    self.logger,
                 )
             final_answer = chat_message.content
             got_final_answer = True
