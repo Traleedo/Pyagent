@@ -16,7 +16,7 @@ from rich.panel import Panel
 from rich.rule import Rule
 from rich.text import Text
 
-from ..context import CondenserBase, View, view_to_messages
+from ..context import CondenserBase, ContextBuilder, ObservationTrimmer, TokenBudget
 from ..core.errors import (
     AgentError,
     AgentExecutionError,
@@ -129,6 +129,8 @@ class MultiStepAgent(ABC):
         tool_timeout: float | None = 30.0,
         permission_manager: PermissionManager | None = None,
         condenser: CondenserBase | None = None,
+        observation_trimmer: ObservationTrimmer | None = None,
+        token_budget: TokenBudget | None = None,
         logger: AgentLogger | None = None,
     ):
         self.agent_name = self.__class__.__name__
@@ -166,11 +168,25 @@ class MultiStepAgent(ABC):
         self.task: str | None = None
         self.memory = AgentMemory(self.system_prompt)
 
-        # Context engine (M3): the model sees the (possibly condensed) rolling
-        # view, never raw memory. Without a condenser the view == full history.
+        # Context engine (M3): the model sees the (possibly condensed, trimmed)
+        # rolling view built by ContextBuilder, never raw memory. Without any
+        # context-engine part the legacy full-history path is used.
         self.condenser = condenser
-        self.context_view = View()
-        self._viewed_step_count = 0
+        self.observation_trimmer = observation_trimmer
+        self.token_budget = token_budget
+        if condenser is not None or observation_trimmer is not None or token_budget is not None:
+            self._context_builder = ContextBuilder(
+                condenser=condenser,
+                trimmer=observation_trimmer,
+                budget=token_budget,
+                model=model,
+            )
+            # The budget is the condenser's HARD pressure signal: token
+            # pressure must trigger condensation before the request goes out.
+            if token_budget is not None and condenser is not None:
+                condenser.budget = token_budget
+        else:
+            self._context_builder = None
 
         if logger is None:
             self.logger = AgentLogger(level=verbosity_level)
@@ -298,8 +314,8 @@ class MultiStepAgent(ABC):
         if reset:
             self.memory.reset()
             self.monitor.reset()
-            self.context_view = View()
-            self._viewed_step_count = 0
+            if self._context_builder is not None:
+                self._context_builder.reset()
 
         self.logger.log_task(
             content=self.task.strip(),
@@ -499,24 +515,13 @@ class MultiStepAgent(ABC):
         self,
         summary_mode: bool = False,
     ) -> list[ChatMessage]:
-
+        if self._context_builder is not None:
+            # M3: single composition point — sync/condense → trim → render → budget check.
+            return self._context_builder.build(self.memory, summary_mode=summary_mode)
         messages = self.memory.system_prompt.to_messages(summary_mode=summary_mode)
-        if self.condenser is not None:
-            # M3: render the rolling (possibly condensed) view.
-            self._refresh_context_view()
-            messages.extend(view_to_messages(self.context_view, summary_mode=summary_mode))
-        else:
-            for memory_step in self.memory.steps:
-                messages.extend(memory_step.to_messages(summary_mode=summary_mode))
+        for memory_step in self.memory.steps:
+            messages.extend(memory_step.to_messages(summary_mode=summary_mode))
         return messages
-
-    def _refresh_context_view(self) -> None:
-        """Pull newly appended memory steps into the rolling context view, then
-        let the condenser shrink it if a threshold is exceeded."""
-        new_steps = self.memory.steps[self._viewed_step_count :]
-        self._viewed_step_count = len(self.memory.steps)
-        self.context_view.steps.extend(new_steps)
-        self.context_view = self.condenser.condense(self.context_view, agent_llm=self.model)
     
     def _generate_planning_step(self, task, is_first_step: bool, step: int)-> Generator[ChatMessageStreamDelta | PlanningStep]:
         start_time = time.time()

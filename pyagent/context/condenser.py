@@ -1,33 +1,32 @@
 from __future__ import annotations
 
-import importlib.resources
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from enum import Enum
+from typing import TYPE_CHECKING
 
 from ..core.errors import NoCondensationAvailableException
 from ..memory.memory import MemoryStep
 from ..model.models import BaseModel
-from ..model.schema import ChatMessage, MessageRole
-from ..utils import populate_template
-from .base import Condensation, View, step_to_text
-from .tokens import content_text, view_token_count
+from .base import Condensation, View
+from .summarize import LLMSummarizer, maybe_truncate
+from .tokens import view_token_count
+
+if TYPE_CHECKING:
+    from .budget import TokenBudget
 
 logger = logging.getLogger(__name__)
 
-
-def _load_prompt(name: str) -> str:
-    # Pin the encoding: locale fallback (GBK on Chinese Windows) chokes on UTF-8 content.
-    return (
-        importlib.resources.files("pyagent.context.prompts").joinpath(name).read_text(encoding="utf-8")
-    )
-
-
-def maybe_truncate(text: str, truncate_after: int | None = None) -> str:
-    if truncate_after is None or len(text) <= truncate_after:
-        return text
-    return text[:truncate_after] + " …[truncated]"
+__all__ = [
+    "Reason",
+    "CondensationRequirement",
+    "CondenserBase",
+    "RollingCondenserBase",
+    "RecentStepsCondenser",
+    "LLMSummarizingCondenser",
+    "maybe_truncate",
+]
 
 
 class Reason(Enum):
@@ -53,7 +52,14 @@ class CondenserBase(ABC):
     Contract: ``condense`` NEVER mutates the input view; it returns a new one
     (or the same object when nothing needs to change). All condensers are sync
     — the runtime is generator-based, not asyncio (yet).
+
+    ``budget`` may be attached by the runtime after construction (the agent
+    wires its TokenBudget into the condenser so token pressure becomes a
+    HARD condensation reason). Condensers that ignore token counts simply
+    never read it.
     """
+
+    budget: "TokenBudget | None" = None
 
     @abstractmethod
     def condense(self, view: View, agent_llm: BaseModel | None = None) -> View:
@@ -160,6 +166,7 @@ class LLMSummarizingCondenser(RollingCondenserBase):
         minimum_progress: float = 0.1,
         hard_context_reset_max_retries: int = 5,
         hard_context_reset_context_scaling: float = 0.8,
+        budget: "TokenBudget | None" = None,
     ):
         if max_size <= 0:
             raise ValueError("max_size must be positive")
@@ -174,6 +181,9 @@ class LLMSummarizingCondenser(RollingCondenserBase):
         self.minimum_progress = minimum_progress
         self.hard_context_reset_max_retries = hard_context_reset_max_retries
         self.hard_context_reset_context_scaling = hard_context_reset_context_scaling
+        # How forgotten content is compacted (swappable, reusable).
+        self.summarizer = LLMSummarizer(model)
+        self.budget = budget
 
     def handles_condensation_requests(self) -> bool:
         return True
@@ -184,7 +194,11 @@ class LLMSummarizingCondenser(RollingCondenserBase):
     def _effective_max_tokens(self, agent_llm: BaseModel | None) -> int | None:
         limits = [
             limit
-            for limit in (self.max_tokens, getattr(agent_llm, "effective_max_input_tokens", None))
+            for limit in (
+                self.max_tokens,
+                self.budget.effective_input_limit() if self.budget is not None else None,
+                getattr(agent_llm, "effective_max_input_tokens", None),
+            )
             if limit is not None
         ]
         return min(limits) if limits else None
@@ -241,17 +255,6 @@ class LLMSummarizingCondenser(RollingCondenserBase):
             prior_summary=view.summary,
         )
 
-    def _build_summary_messages(self, event_strings: Sequence[str]) -> list[ChatMessage]:
-        system_prompt = _load_prompt("summary_system.j2")
-        step_template = _load_prompt("summary_step.j2")
-        return [
-            ChatMessage(role=MessageRole.SYSTEM, content=system_prompt),
-            ChatMessage(
-                role=MessageRole.USER,
-                content=populate_template(step_template, {"events": list(event_strings)}),
-            ),
-        ]
-
     def _generate_condensation(
         self,
         forgotten_indices: list[int],
@@ -260,24 +263,11 @@ class LLMSummarizingCondenser(RollingCondenserBase):
         prior_summary: str | None = None,
         max_event_str_length: int | None = None,
     ) -> Condensation:
-        assert forgotten_steps, "No steps to condense."
-        event_strings = [
-            maybe_truncate(step_to_text(step), truncate_after=max_event_str_length)
-            for step in forgotten_steps
-        ]
-        if prior_summary:
-            event_strings.insert(0, f"Previous summary:\n{prior_summary}")
-
-        messages = self._build_summary_messages(event_strings)
-        try:
-            response = self.model.generate(messages)
-        except Exception as e:
-            raise NoCondensationAvailableException(f"Summarization model call failed: {e}") from e
-
-        summary = content_text(response.content).strip()
-        if not summary:
-            raise NoCondensationAvailableException("Summarization model returned no content.")
-
+        summary = self.summarizer.summarize(
+            forgotten_steps,
+            prior_summary=prior_summary,
+            max_event_str_length=max_event_str_length,
+        )
         return Condensation(
             forgotten_step_indices=set(forgotten_indices),
             summary=summary,

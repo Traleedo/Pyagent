@@ -1,4 +1,6 @@
 from .base import Condensation, View, step_to_text, view_to_messages
+from .budget import TokenBudget
+from .builder import ContextBuilder
 from .condenser import (
     CondensationRequirement,
     CondenserBase,
@@ -7,6 +9,7 @@ from .condenser import (
     RecentStepsCondenser,
     RollingCondenserBase,
 )
+from .summarize import LLMSummarizer, maybe_truncate
 from .tokens import (
     CHARS_PER_TOKEN,
     content_text,
@@ -16,18 +19,36 @@ from .tokens import (
     message_tokens,
     view_token_count,
 )
+from .trimming import (
+    DEFAULT_MAX_OBSERVATION_CHARS,
+    MaskingCondenser,
+    ObservationTrimmer,
+    trim_middle,
+)
 
 __all__ = [
+    # base
     "View",
     "Condensation",
     "view_to_messages",
     "step_to_text",
+    # four-piece set (M3)
+    "ContextBuilder",
+    "TokenBudget",
+    "ObservationTrimmer",
+    "MaskingCondenser",
+    "LLMSummarizer",
+    "trim_middle",
+    "DEFAULT_MAX_OBSERVATION_CHARS",
+    # condensers
     "CondenserBase",
     "RollingCondenserBase",
     "RecentStepsCondenser",
     "LLMSummarizingCondenser",
     "Reason",
     "CondensationRequirement",
+    "maybe_truncate",
+    # tokens
     "estimate_tokens",
     "message_tokens",
     "count_messages_tokens",

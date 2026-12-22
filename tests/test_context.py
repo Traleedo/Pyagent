@@ -289,3 +289,287 @@ class TestAgentContextWiring:
         assert agent.run(task="add once") == "done"
         sent = str([m.content for m in model.last_messages])
         assert "New task" in sent  # untouched default path
+
+
+# ---------------------------------------------------------------------------
+# M3 four-piece set: TokenBudget / ObservationTrimmer(+Masking) / LLMSummarizer
+# / ContextBuilder
+# ---------------------------------------------------------------------------
+
+
+class BigOutputTool(Tool):
+    name = "big_output"
+    description = "Returns a huge string."
+    inputs = {}
+    output_type = "string"
+
+    def forward(self) -> str:
+        return "A" * 10000
+
+
+def big_action(step_number: int, text: str) -> ActionStep:
+    return ActionStep(
+        step_number=step_number,
+        timing=Timing(start_time=0.0, end_time=0.1),
+        observations=text,
+    )
+
+
+class TestTokenBudget:
+    def test_effective_input_limit_reserves_output(self):
+        budget = TokenBudget(input_limit=10_000, output_reserve=1024)
+        assert budget.effective_input_limit() == 10_000 - 1024
+
+    def test_headroom_and_exceeds(self):
+        budget = TokenBudget(input_limit=100, output_reserve=0)
+        messages = [ChatMessage(role=MessageRole.USER, content="x" * 400)]
+        # 400 chars / 4 + 4 overhead = 104 tokens > 100
+        assert budget.exceeds(messages)
+        assert budget.headroom(messages) == 100 - 104
+        short = [ChatMessage(role=MessageRole.USER, content="hi")]
+        assert not budget.exceeds(short)
+        assert budget.headroom(short) > 0
+
+    def test_unlimited_budget_never_exceeds(self):
+        budget = TokenBudget()
+        huge = [ChatMessage(role=MessageRole.USER, content="x" * 10**7)]
+        assert not budget.exceeds(huge)
+        assert budget.headroom(huge) is None
+
+    def test_validation(self):
+        with pytest.raises(ValueError):
+            TokenBudget(input_limit=0)
+        with pytest.raises(ValueError):
+            TokenBudget(input_limit=100, output_reserve=100)
+
+    def test_pluggable_counter(self):
+        budget = TokenBudget(input_limit=10, output_reserve=0, counter=lambda msgs: 999)
+        assert budget.used([]) == 999
+
+
+class TestObservationTrimmer:
+    def test_short_text_untouched(self):
+        trimmer = ObservationTrimmer(max_chars=100, keep_head=40, keep_tail=40)
+        assert trimmer.trim_text("short") == "short"
+        assert trimmer.trim_text(None) is None
+
+    def test_long_text_keeps_head_and_tail(self):
+        trimmer = ObservationTrimmer(max_chars=100, keep_head=40, keep_tail=40)
+        text = "H" * 40 + "M" * 1000 + "T" * 40
+        trimmed = trimmer.trim_text(text)
+        assert len(trimmed) < 200  # bounded, far below the original 1080
+        assert trimmed.startswith("H" * 40)
+        assert trimmed.endswith("T" * 40)
+        assert "characters omitted" in trimmed
+        assert "1000 characters omitted" in trimmed  # exactly the middle
+
+    def test_trim_view_is_non_mutating(self):
+        trimmer = ObservationTrimmer(max_chars=50, keep_head=20, keep_tail=20)
+        original = big_action(1, "x" * 500)
+        view = View(steps=[original])
+        trimmed_view = trimmer.trim_view(view)
+        # Original step and view untouched: memory is the database.
+        assert len(original.observations) == 500
+        assert len(view.steps[0].observations) == 500
+        assert len(trimmed_view.steps[0].observations) < 100
+        assert trimmed_view.steps[0] is not original
+
+    def test_trim_view_passes_other_steps_through(self):
+        trimmer = ObservationTrimmer(max_chars=50, keep_head=20, keep_tail=20)
+        task = TaskStep(task="do things")
+        action = big_action(1, "y" * 500)
+        out = trimmer.trim_view(View(steps=[task, action]))
+        assert out.steps[0] is task  # non-ActionStep shared, not copied
+        assert out.steps[1] is not action
+
+    def test_trim_messages_truncates_tool_responses_only(self):
+        trimmer = ObservationTrimmer(max_chars=50, keep_head=20, keep_tail=20)
+        messages = [
+            ChatMessage(role=MessageRole.USER, content="x" * 500),  # untouched
+            ChatMessage(role=MessageRole.TOOL_RESPONSE, content=[{"type": "text", "text": "y" * 500}]),
+        ]
+        out = trimmer.trim_messages(messages)
+        assert out[0] is messages[0]
+        assert len(content_text(out[1].content)) < 100
+        assert "characters omitted" in content_text(out[1].content)
+
+    def test_validation(self):
+        with pytest.raises(ValueError):
+            ObservationTrimmer(max_chars=0)
+        with pytest.raises(ValueError):
+            ObservationTrimmer(max_chars=100, keep_head=60, keep_tail=60)
+
+
+class TestMaskingCondenser:
+    def _view(self, n: int) -> View:
+        return View(steps=[big_action(i + 1, f"obs{i + 1} long " * 50) for i in range(n)])
+
+    def test_masks_old_observations_keeps_recent(self):
+        condenser = MaskingCondenser(keep_recent=2)
+        view = self._view(4)
+        out = condenser.condense(view)
+        assert len(out) == 4  # structure preserved: no steps dropped
+        assert out.steps[0].observations.startswith("[observation omitted")
+        assert out.steps[1].observations.startswith("[observation omitted")
+        assert "obs3" in out.steps[2].observations  # recent window untouched
+        assert "obs4" in out.steps[3].observations
+
+    def test_non_mutating(self):
+        view = self._view(4)
+        MaskingCondenser(keep_recent=1).condense(view)
+        assert view.steps[0].observations.startswith("obs1")
+
+    def test_idempotent_on_rolling_view(self):
+        condenser = MaskingCondenser(keep_recent=1)
+        view = condenser.condense(self._view(3))
+        again = condenser.condense(view)  # re-condensing the rolling view
+        # The masked placeholder is not re-masked and stays stable.
+        assert again.steps[0].observations == view.steps[0].observations
+        assert again.steps[1].observations == view.steps[1].observations
+
+    def test_small_view_returned_unchanged(self):
+        view = self._view(2)
+        assert MaskingCondenser(keep_recent=2).condense(view) is view
+
+
+class TestLLMSummarizer:
+    def test_summarize_builds_prompt_with_steps_and_prior_summary(self):
+        model = SummaryFakeModel()
+        summarizer = LLMSummarizer(model)
+        steps = [big_action(1, "obs one"), big_action(2, "obs two")]
+        result = summarizer.summarize(steps, prior_summary="PRIOR")
+        assert result == "SUMMARY_TEXT"
+        sent = str(model.last_messages)
+        assert "obs one" in sent and "obs two" in sent
+        assert "Previous summary:" in sent and "PRIOR" in sent
+        # The structured tracking rules from the system prompt are present.
+        assert "TASK_TRACKING" in sent
+
+    def test_empty_output_raises_no_condensation(self):
+        class EmptyModel(BaseModel):
+            def generate(self, messages, **kwargs):
+                return ChatMessage(role=MessageRole.ASSISTANT, content="  ")
+
+        with pytest.raises(NoCondensationAvailableException):
+            LLMSummarizer(EmptyModel(model_id="empty")).summarize([big_action(1, "x")])
+
+    def test_model_failure_raises_no_condensation(self):
+        class FailingModel(BaseModel):
+            def generate(self, messages, **kwargs):
+                raise RuntimeError("boom")
+
+        with pytest.raises(NoCondensationAvailableException):
+            LLMSummarizer(FailingModel(model_id="fail")).summarize([big_action(1, "x")])
+
+
+class TestContextBuilder:
+    def _memory(self, steps) -> "AgentMemory":
+        from pyagent.memory.memory import AgentMemory
+
+        memory = AgentMemory("You are a test agent.")
+        memory.steps = list(steps)
+        return memory
+
+    def test_build_without_parts_renders_full_history(self):
+        builder = ContextBuilder()
+        memory = self._memory([TaskStep(task="the task"), big_action(1, "obs1")])
+        messages = builder.build(memory)
+        assert messages[0].role == MessageRole.SYSTEM
+        sent = str([m.content for m in messages])
+        assert "the task" in sent and "obs1" in sent
+
+    def test_build_with_trimmer_bounds_observations_not_memory(self):
+        trimmer = ObservationTrimmer(max_chars=80, keep_head=30, keep_tail=30)
+        builder = ContextBuilder(trimmer=trimmer)
+        memory = self._memory([big_action(1, "z" * 1000)])
+        messages = builder.build(memory)
+        assert "characters omitted" in str(messages)
+        assert len(memory.steps[0].observations) == 1000  # database untouched
+
+    def test_sync_is_incremental_and_reset_clears_state(self):
+        calls = []
+
+        class CountingCondenser(RecentStepsCondenser):
+            def condense(self, view, agent_llm=None):
+                calls.append(len(view))
+                return super().condense(view, agent_llm)
+
+        builder = ContextBuilder(condenser=CountingCondenser(keep_last=10))
+        memory = self._memory([big_action(1, "a"), big_action(2, "b")])
+        builder.build(memory)
+        builder.build(memory)  # no new steps -> sync appends nothing
+        assert calls == [2, 2]  # but the condenser is still consulted each build
+        builder.reset()
+        assert len(builder.view) == 0
+        memory.steps.append(big_action(3, "c"))
+        builder.build(memory)
+        assert calls[-1] == 3  # reset view re-syncs from scratch
+
+    def test_budget_exceeded_warns_but_returns_messages(self):
+        budget = TokenBudget(input_limit=10, output_reserve=0)
+        builder = ContextBuilder(budget=budget)
+        memory = self._memory([big_action(1, "w" * 400)])
+        messages = builder.build(memory)  # must not raise / not drop content
+        assert "www" in str(messages)
+        assert builder.headroom(messages) < 0
+
+
+class TestAgentContextEngineWiring:
+    def test_observation_trimmer_bounds_what_the_model_sees(self):
+        model = FakeModel(
+            [
+                tool_call_msg("big_output", {}),
+                ChatMessage(role=MessageRole.ASSISTANT, content="done"),
+            ]
+        )
+        agent = ToolCallingAgent(
+            tools=[BigOutputTool()],
+            model=model,
+            observation_trimmer=ObservationTrimmer(max_chars=200, keep_head=80, keep_tail=80),
+        )
+        assert agent.run(task="get big output") == "done"
+        sent = str([m.content for m in model.last_messages])
+        assert "characters omitted" in sent  # the model saw a trimmed observation
+        # ...and the request stayed bounded (10k chars of A's never sent whole)
+        assert "A" * 300 not in sent
+        # Memory keeps the full output: the view is a projection, not the store.
+        tool_step = next(s for s in agent.memory.steps if getattr(s, "observations", None))
+        assert len(tool_step.observations) == 10_000
+
+    def test_masking_condenser_in_agent_loop(self):
+        model = FakeModel(
+            [
+                tool_call_msg("calculator", {"a": 1, "b": 1}),
+                tool_call_msg("calculator", {"a": 2, "b": 2}),
+                tool_call_msg("calculator", {"a": 3, "b": 3}),
+                ChatMessage(role=MessageRole.ASSISTANT, content="done"),
+            ]
+        )
+        agent = ToolCallingAgent(
+            tools=[Adder()],
+            model=model,
+            condenser=MaskingCondenser(keep_recent=2),
+        )
+        assert agent.run(task="add thrice") == "done"
+        sent = str([m.content for m in model.last_messages])
+        assert "observation omitted" in sent  # the oldest observation was masked
+        assert "4" in sent and "6" in sent  # recent observations stay visible
+        # Memory still holds the real observations.
+        first_tool_step = next(s for s in agent.memory.steps if getattr(s, "observations", None))
+        assert first_tool_step.observations.strip() == "2"
+
+    def test_budget_is_wired_into_condenser_as_hard_pressure(self):
+        condenser = LLMSummarizingCondenser(model=SummaryFakeModel(), max_size=240)
+        budget = TokenBudget(input_limit=50, output_reserve=10)
+        agent = ToolCallingAgent(
+            tools=[Adder()],
+            model=FakeModel(),
+            condenser=condenser,
+            token_budget=budget,
+        )
+        assert agent._context_builder.budget is budget
+        assert condenser.budget is budget
+        # Token pressure from the budget alone (max_size=240 so EVENTS can't
+        # fire) is a HARD requirement.
+        view = View(steps=[big_action(i + 1, "pressure " * 100) for i in range(3)])
+        assert condenser.condensation_requirement(view) == CondensationRequirement.HARD
