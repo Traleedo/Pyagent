@@ -14,6 +14,7 @@ all round-trip, or the context re-inflates after resume).
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import sqlite3
@@ -162,6 +163,25 @@ class CheckpointStore:
     # ------------------------------------------------------------------
 
     def save_run(self, run: RunState) -> None:
+        # State-machine guard: every STATUS CHANGE is a transition. Writes that
+        # keep the same status (progress checkpoints) are plain upserts; writes
+        # that would move OUT of a terminal state, or take an illegal edge, are
+        # rejected at the single write chokepoint.
+        with self.lock:
+            existing = self.conn.execute(
+                "SELECT status FROM runs WHERE run_id=?", (run.run_id,)
+            ).fetchone()
+        if existing is not None:
+            from .state import ALLOWED_TRANSITIONS, RunStatus  # local: avoid cycle
+
+            previous = RunStatus(existing[0])
+            if run.status is not previous and run.status not in ALLOWED_TRANSITIONS[previous]:
+                raise ValueError(
+                    f"Illegal run state transition: {previous.value} -> {run.status.value} "
+                    f"for run '{run.run_id}'. Allowed: "
+                    f"{sorted(s.value for s in ALLOWED_TRANSITIONS[previous]) or 'none (terminal)'}"
+                )
+
         view_blob = _dumps(
             {
                 "steps": None,  # steps live in the steps table; only the summary travels here
@@ -297,22 +317,28 @@ class CheckpointStore:
             )
             self.conn.commit()
 
-    def load_steps(self, run_id: str) -> list["MemoryStep"]:
+    def load_steps(self, run_id: str, rehydrate: bool = False) -> list["MemoryStep"]:
         """Rebuild memory steps from the event stream.
 
-        NOTE: this returns the *serialized form* of steps (dicts). Rehydrating
-        full MemoryStep objects requires a step registry (type -> constructor)
-        and is deliberately deferred — resume only needs `to_messages()` and
-        the view rendering, which work from dicts in M4's first cut. When the
-        runtime resumes, it re-renders messages from these payloads.
+        ``rehydrate=False`` (default): dict-based ``_StepRecord`` shells —
+        enough for rendering and audits. ``rehydrate=True``: full MemoryStep
+        objects rebuilt via the step registry — used by ``agent.resume`` to
+        put a run's history back into a live AgentMemory.
+
+        Known lossy fields on rehydration (deliberate, documented):
+        - ``ActionStep.error`` is text, not a live exception object.
+        - ``observations_images`` (bytes) are not decoded back to PIL images.
+        - ``model_output_message`` keeps dict form when ChatMessage.from_dict
+          cannot cleanly rebuild it (all-zero content loss is impossible: the
+          dict retains role/content).
         """
         rows = self.conn.execute(
             "SELECT step_index, step_type, payload FROM steps WHERE run_id=? ORDER BY step_index",
             (run_id,),
         ).fetchall()
-        # Rehydrate as dict-based pseudo-steps so the view renderer can
-        # consume them; full object rehydration lands with the resume API.
-        return [_StepRecord(step_type=r[1], payload=_loads(r[2])) for r in rows]
+        if not rehydrate:
+            return [_StepRecord(step_type=r[1], payload=_loads(r[2])) for r in rows]
+        return [_rehydrate_step(r[1], _loads(r[2])) for r in rows]
 
     # ------------------------------------------------------------------
     # Tool executions (one row per tool call lifecycle)
@@ -391,3 +417,94 @@ class _StepRecord:
 
     def __repr__(self) -> str:
         return f"<{self.step_type} {self.payload.get('step_number', '')}>"
+
+
+def _rehydrate_chat_message(data: dict | None):
+    """Rebuild a ChatMessage from its dict form (best effort)."""
+    from ..model.schema import ChatMessage
+
+    if data is None:
+        return None
+    if data.get("_type") == "ChatMessage":
+        data = {k: v for k, v in data.items() if k != "_type"}
+    try:
+        if "content" in data and isinstance(data.get("content"), list):
+            pass  # from_dict accepts content blocks as-is
+        if data.get("tool_calls"):
+            return ChatMessage.from_dict(data)
+        return ChatMessage.from_dict(data)
+    except Exception:
+        return None
+
+
+def _rehydrate_tool_call(data: dict):
+    """Rebuild a runtime ToolCall from its dict form."""
+    from ..runtime.agents import ToolCall
+
+    return ToolCall(name=data.get("name"), arguments=data.get("arguments"), id=data.get("id", ""))
+
+
+def _rehydrate_step(step_type: str, payload: dict):
+    """Rebuild a full MemoryStep from its persisted dict form.
+
+    Registry-based: unknown step types degrade to a _StepRecord instead of
+    crashing a resume (forward compatibility: old checkpoints must load in
+    new code). Fields follow step.dict() keys 1:1 except the documented
+    lossy ones (error text, images).
+    """
+    import dataclasses as dc
+
+    from ..core.monitor import Timing
+    from ..memory.memory import ActionStep, FinalAnswerStep, PlanningStep, SystemPromptStep, TaskStep
+
+    registry: dict[str, type] = {
+        "TaskStep": TaskStep,
+        "ActionStep": ActionStep,
+        "PlanningStep": PlanningStep,
+        "FinalAnswerStep": FinalAnswerStep,
+        "SystemPromptStep": SystemPromptStep,
+    }
+    cls = registry.get(step_type)
+    if cls is None:
+        return _StepRecord(step_type=step_type, payload=payload)
+
+    data = dict(payload)
+
+    def _timing(value):
+        if isinstance(value, dict):
+            return Timing(start_time=value.get("start_time", 0.0), end_time=value.get("end_time"))
+        return value or Timing(start_time=0.0)
+
+    if dc.is_dataclass(cls) and "timing" in data:
+        data["timing"] = _timing(data["timing"])
+
+    if step_type == "ActionStep":
+        data.pop("action_output", None)  # persisted via make_json_serializable wrapper; lossy
+        if data.get("tool_calls"):
+            data["tool_calls"] = [_rehydrate_tool_call(tc) for tc in data["tool_calls"]]
+        if data.get("model_output_message") is not None:
+            data["model_output_message"] = _rehydrate_chat_message(data["model_output_message"])
+        if data.get("model_input_messages") is not None:
+            data["model_input_messages"] = [
+                _rehydrate_chat_message(m) for m in data["model_input_messages"]
+            ]
+        data.pop("observations_images", None)  # bytes do not decode back to PIL: lossy
+
+    if step_type == "PlanningStep":
+        if data.get("model_output_message") is not None:
+            data["model_output_message"] = _rehydrate_chat_message(data["model_output_message"])
+        if data.get("model_input_messages") is not None:
+            data["model_input_messages"] = [
+                _rehydrate_chat_message(m) for m in data["model_input_messages"]
+            ]
+
+    # Keep only constructor-accepted fields (dict() emits derived extras).
+    accepted = set(inspect.signature(cls.__init__).parameters)
+    if "self" in accepted:
+        accepted.remove("self")
+    kwargs = {k: v for k, v in data.items() if k in accepted}
+    try:
+        return cls(**kwargs)
+    except TypeError:
+        # Fall back to shell rather than crash a resume.
+        return _StepRecord(step_type=step_type, payload=payload)

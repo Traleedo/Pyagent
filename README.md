@@ -259,8 +259,8 @@ The first milestone is a dependable single-agent runtime, not a full-featured au
 - [x] **M0 — Contracts and architecture:** define core schemas, module boundaries, and error model.
 - [x] **M1 — Agent Core:** model adapter, message protocol, and bounded Agent Loop.
 - [x] **M2 — Tool Runtime:** registry, schemas, dispatcher, executor, permissions, timeout handling.
-- [ ] **M3 — Context Engine:** context builder, token budgeting, tool-output handling, basic history trimming.
-- [ ] **M4 — State & Persistence:** session/run state, SQLite checkpoint, pause/resume semantics.
+- [x] **M3 — Context Engine:** context builder, token budgeting, tool-output handling, basic history trimming.
+- [x] **M4 — State & Persistence:** session/run state, SQLite checkpoint, pause/resume semantics.
 - [ ] **M5 — Coding Agent:** workspace-aware file tools, code search, controlled shell, edit and test workflow.
 - [ ] **M6 — Planning & Workflow:** task decomposition, DAG validation, conditional routing, scheduling.
 - [ ] **M7 — Memory:** persistent memory, retrieval, update and expiration policies.

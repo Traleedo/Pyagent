@@ -15,6 +15,7 @@ from pyagent.context.base import View, Condensation
 from pyagent.core.monitor import Timing, TokenUsage
 from pyagent.memory.memory import ActionStep, TaskStep
 from pyagent.state import (
+    ALLOWED_TRANSITIONS,
     CheckpointStore,
     RunState,
     RunStatus,
@@ -173,12 +174,15 @@ class TestRunRoundTrip:
         assert loaded.error == "awaiting approval"
 
     def test_status_enum_round_trip_all_values(self, store):
+        """Every enum value round-trips through the persisted form. Each status
+        gets its OWN run: after the state-machine guard, writing a second
+        status onto the same row would be an illegal transition."""
         store.save_session(make_session())
-        run = make_run()
-        for status in RunStatus:
+        for index, status in enumerate(RunStatus):
+            run = make_run(run_id=f"run-enum-{index}")
             run.status = status
             store.save_run(run)
-            assert store.load_run("run-1").status is status
+            assert store.load_run(f"run-enum-{index}").status is status
 
     def test_view_summary_and_condensation_survive(self, store):
         """M3 trio deep check: summary text + condensation record round-trip."""
@@ -348,3 +352,59 @@ class TestFullScenario:
         # RunState.steps aliases the view steps: one source of truth.
         assert reconstructed.steps is reconstructed.context_view.steps
         conn2.close()
+
+
+class TestStateMachineGuard:
+    """The write chokepoint enforces ALLOWED_TRANSITIONS (M4)."""
+
+    def test_progress_checkpoints_are_same_status_upserts(self, store):
+        """RUNNING -> RUNNING progress writes are legal (plain data updates)."""
+        store.save_session(make_session())
+        run = make_run()
+        store.save_run(run)
+        run.steps_number = 5  # progress update, same status
+        store.save_run(run)
+        assert store.get("run-1").steps_number == 5
+
+    def test_legal_transition_matrix(self, store):
+        """Every legal edge must pass — each edge on its OWN fresh run, since a
+        transition consumes the row's state (no folding back mid-matrix)."""
+        store.save_session(make_session())
+        edge = 0
+        for start, allowed_set in ALLOWED_TRANSITIONS.items():
+            for target in allowed_set:
+                run_id = f"run-edge-{edge}"
+                edge += 1
+                run = make_run(run_id=run_id)
+                run.status = start
+                store.save_run(run)
+                run.status = target
+                store.save_run(run)  # the legal edge itself must not raise
+                assert store.get(run_id).status is target
+
+    def test_terminal_statuses_have_no_outgoing_edges(self, store):
+        from itertools import product
+
+        store.save_session(make_session())
+        for terminal in (RunStatus.SUCCESS, RunStatus.MAX_STEPS_ERROR, RunStatus.ERROR):
+            for other in RunStatus:
+                if other is terminal:
+                    continue
+                run = make_run(run_id=f"run-term-{terminal.value}-{other.value}")
+                run.status = terminal
+                store.save_run(run)
+                run.status = other
+                with pytest.raises(ValueError, match="Illegal run state transition"):
+                    store.save_run(run)
+
+    def test_running_rejects_jump_to_itself_via_transition_check(self, store):
+        """Same-status write is legal, but a RUNNING run can never become a
+        terminal status twice through different paths."""
+        store.save_session(make_session())
+        run = make_run()
+        store.save_run(run)
+        run.status = RunStatus.SUCCESS
+        store.save_run(run)
+        run.status = RunStatus.ERROR  # terminal -> terminal jump
+        with pytest.raises(ValueError, match="Illegal"):
+            store.save_run(run)

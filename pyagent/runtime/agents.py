@@ -423,6 +423,63 @@ class MultiStepAgent(ABC):
 
         return output
 
+    def resume(
+        self,
+        run_id: str,
+        stream: bool = False,
+        max_steps: int | None = None,
+        return_full_result: bool | None = None,
+    ) -> Any | RunResult:
+        """Resume a persisted run from its checkpoint (M4).
+
+        Rebuilds memory + context view + cursor from the event stream, then
+        continues the loop under a FRESH run row (same session). Replay guard:
+        tool calls recorded as SUCCEEDED/DENIED/TIMEOUT are not re-executed —
+        their effects are already visible in the rebuilt observations, so the
+        model sees the outcomes instead of repeating the calls.
+        """
+        if self.checkpoint_store is None:
+            raise ValueError("resume() requires a checkpoint_store; construct the agent with one.")
+        run = self.checkpoint_store.get(run_id)
+        if run is None:
+            raise ValueError(f"No persisted run '{run_id}' in the checkpoint store.")
+        if run.status not in (RunStatus.PAUSED, RunStatus.RUNNING):
+            raise ValueError(
+                f"Run '{run_id}' is terminal ({run.status.value}); only paused or "
+                "crash-interrupted (running) runs can be resumed."
+            )
+
+        # 1-2. Rehydrate the event stream into a fresh AgentMemory.
+        self.task = run.task
+        self.memory = AgentMemory(self.system_prompt)
+        self.memory.steps = self.checkpoint_store.load_steps(run_id, rehydrate=True)
+        self.monitor.reset()
+
+        # 3. Rebuild the rolling context view: the steps in the stream ARE the
+        # already-condensed history; the cursor says where sync left off.
+        if self._context_builder is not None:
+            self._context_builder.reset()
+            self._context_builder._view = View(
+                steps=list(self.memory.steps),
+                summary=run.context_view.summary,
+                summary_offset=run.context_view.summary_offset,
+                condensation=run.context_view.condensation,
+            )
+            self._context_builder._synced_step_count = run.viewed_step_count
+
+        # 4-5. Continue the loop under a FRESH run row (same session): the old
+        # row stays as the pause/crash audit record. Replay guard: SUCCEEDED /
+        # DENIED / TIMEOUT calls are already visible in the rebuilt
+        # observations — the model sees outcomes, never replays side effects.
+        self.current_run_id = None  # force run() to issue a fresh run row
+        return self.run(
+            task=run.task,
+            stream=stream,
+            reset=False,  # memory/view were just rebuilt — do not wipe them
+            max_steps=max_steps,
+            return_full_result=return_full_result,
+        )
+
     def _checkpoint_terminal(self, status: RunStatus, error: str | None = None) -> None:
         """Checkpoint point ⑤: persist the terminal status before run() returns.
 

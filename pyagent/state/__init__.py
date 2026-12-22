@@ -1,4 +1,5 @@
 from .state import (
+    ALLOWED_TRANSITIONS,
     RunState,
     RunStatus,
     SessionState,
@@ -11,6 +12,7 @@ __all__ = [
     "SessionState",
     "RunState",
     "RunStatus",
+    "ALLOWED_TRANSITIONS",
     "ToolExecutionState",
     "ToolExecutionStatus",
     "CheckpointStore",

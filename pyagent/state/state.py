@@ -19,6 +19,26 @@ class RunStatus(Enum):
     MAX_STEPS_ERROR = "max_steps_error"
     ERROR = "error"
 
+
+#: Legal state-machine transitions. Terminal statuses (SUCCESS / MAX_STEPS_ERROR
+#: / ERROR) have no outgoing edges: a finished or failed run stays that way.
+#: The write-time guard in CheckpointStore.save_run enforces this table.
+ALLOWED_TRANSITIONS: dict["RunStatus", set["RunStatus"]] = {
+    RunStatus.RUNNING: {
+        RunStatus.PAUSED,
+        RunStatus.SUCCESS,
+        RunStatus.MAX_STEPS_ERROR,
+        RunStatus.ERROR,
+    },
+    RunStatus.PAUSED: {
+        RunStatus.RUNNING,  # resume
+        RunStatus.ERROR,    # resume failed
+    },
+    RunStatus.SUCCESS: set(),
+    RunStatus.MAX_STEPS_ERROR: set(),
+    RunStatus.ERROR: set(),
+}
+
 class ToolExecutionStatus(Enum):
     PENDING = "pending"
     EXECUTING = "executing"
