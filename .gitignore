@@ -56,3 +56,13 @@ dist/
 # ==============================
 .DS_Store
 Thumbs.db
+
+# secretspplications/key.txt
+_m5_demo/
+
+# local secrets & demo scratch
+applications/key.txt
+_m5_demo/
+
+# runtime checkpoint databases
+.pyagent/
