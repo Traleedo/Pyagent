@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.resources
 import textwrap
 import time
+import uuid
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import copy_context
@@ -17,6 +18,7 @@ from rich.rule import Rule
 from rich.text import Text
 
 from ..context import CondenserBase, ContextBuilder, ObservationTrimmer, TokenBudget
+from ..context.base import View
 from ..core.errors import (
     AgentError,
     AgentExecutionError,
@@ -39,7 +41,10 @@ from ..memory.memory import (
 )
 from ..model.models import BaseModel, agglomerate_stream_deltas
 from ..model.schema import ChatMessage, ChatMessageStreamDelta, MessageRole
+from ..state import CheckpointStore, RunState, RunStatus, SessionState
+from ..state.state import ToolExecutionState, ToolExecutionStatus
 from ..tool import PermissionManager, Tool, ToolDispatcher, ToolExecutor, ToolRegistry, validate_tool_arguments
+from ..tool.result import ToolResult
 from ..utils import is_valid_name, parse_json_if_needed, populate_template
 from .schema import EMPTY_PROMPT_TEMPLATES, PromptTemplates
 
@@ -131,6 +136,8 @@ class MultiStepAgent(ABC):
         condenser: CondenserBase | None = None,
         observation_trimmer: ObservationTrimmer | None = None,
         token_budget: TokenBudget | None = None,
+        checkpoint_store: CheckpointStore | None = None,
+        session_id: str | None = None,
         logger: AgentLogger | None = None,
     ):
         self.agent_name = self.__class__.__name__
@@ -187,6 +194,16 @@ class MultiStepAgent(ABC):
                 condenser.budget = token_budget
         else:
             self._context_builder = None
+
+        # Persistence (M4). None keeps the pre-M4 in-memory-only behavior.
+        # Session identity is agent-instance-scoped: multiple run() calls on the
+        # same agent share one session, unless an explicit session_id continues
+        # an existing one.
+        self.checkpoint_store = checkpoint_store
+        self.session_id = session_id if session_id is not None else str(uuid.uuid4())
+        self.session_created_at = time.time()
+        self.current_run_id: str | None = None
+        self._run_start_time: float | None = None
 
         if logger is None:
             self.logger = AgentLogger(level=verbosity_level)
@@ -325,6 +342,17 @@ class MultiStepAgent(ABC):
         )
         self.memory.steps.append(TaskStep(task=self.task, task_images=images))
 
+        # Checkpoint point ①: the run is a persistable entity from its first
+        # second. TaskStep is event-stream row 0; the run row says RUNNING.
+        if self.checkpoint_store is not None:
+            self.current_run_id = str(uuid.uuid4())
+            self._run_start_time = time.time()
+            self._append_checkpoint_step(self.memory.steps[0])
+            self._checkpoint_progress()
+            # Session identity persists before the first run: last_run_id may
+            # still point at an earlier run (reset=False continuation).
+            self.checkpoint_store.save_session(self._build_session_state())
+
         if getattr(self, "python_executor", None):
             self.python_executor.send_variables(variables=self.state)
             self.python_executor.send_tools({**self.tools, **self.managed_agents})
@@ -334,11 +362,31 @@ class MultiStepAgent(ABC):
             return self._run_stream(task=self.task, max_steps=max_steps, images=images)
 
         run_start_time = time.time()
-        steps = list(self._run_stream(task=self.task, max_steps=max_steps, images=images))
+        try:
+            steps = list(self._run_stream(task=self.task, max_steps=max_steps, images=images))
+        except BaseException as e:
+            # Checkpoint point ⑤ (failure exit): implementation-level errors
+            # (AgentGenerationError) and real crashes must leave an ERROR row,
+            # not a dangling RUNNING one. A run already finalized (PAUSED by
+            # the interrupt path) keeps its status — pause is terminal intent.
+            if self.checkpoint_store is not None and self.current_run_id is not None:
+                existing = self.checkpoint_store.get(self.current_run_id)
+                if existing is None or existing.status is RunStatus.RUNNING:
+                    self._checkpoint_terminal(RunStatus.ERROR, error=f"{type(e).__name__}: {e}")
+            raise
 
         # Outputs are returned only at the end. We only look at the last step.
         assert isinstance(steps[-1], FinalAnswerStep)
         output = steps[-1].output
+
+        # Checkpoint point ⑤ (success exit): SUCCESS or MAX_STEPS_ERROR
+        # depending on how the loop terminated (same semantics as RunResult.state).
+        if self.checkpoint_store is not None and self.current_run_id is not None:
+            if self.memory.steps and isinstance(getattr(self.memory.steps[-1], "error", None), AgentMaxStepsError):
+                terminal_status = RunStatus.MAX_STEPS_ERROR
+            else:
+                terminal_status = RunStatus.SUCCESS
+            self._checkpoint_terminal(terminal_status)
 
         return_full_result = return_full_result if return_full_result is not None else self.return_full_result
         if return_full_result:
@@ -375,6 +423,56 @@ class MultiStepAgent(ABC):
 
         return output
 
+    def _checkpoint_terminal(self, status: RunStatus, error: str | None = None) -> None:
+        """Checkpoint point ⑤: persist the terminal status before run() returns.
+
+        The FinalAnswerStep is not part of the event stream (it is the run's
+        output, not a history step) — the terminal run row IS its durable form.
+        """
+        if self.checkpoint_store is None or self.current_run_id is None:
+            return
+        view, cursor = self._current_view_and_cursor()
+        self.checkpoint_store.save_run(
+            RunState(
+                run_id=self.current_run_id,
+                session_id=self.session_id,
+                task=self.task or "",
+                status=status,
+                steps_number=len(self.memory.steps),
+                steps=self.memory.steps,
+                context_view=view,
+                viewed_step_count=cursor,
+                token_usage=self.monitor.get_total_token_counts(),
+                timing=Timing(start_time=self._run_start_time or time.time(), end_time=time.time()),
+                error=error,
+            )
+        )
+        # Checkpoint point ⑥: the session survives the run — context snapshot
+        # plus the pointer for "resume this session's latest run".
+        self.checkpoint_store.save_session(self._build_session_state())
+
+    def _checkpoint_interrupted(self) -> None:
+        """Checkpoint point ④: cancellation/pause — persist PAUSED before the
+        interrupt error propagates, so the run can be resumed later."""
+        if self.checkpoint_store is None or self.current_run_id is None:
+            return
+        view, cursor = self._current_view_and_cursor()
+        self.checkpoint_store.save_run(
+            RunState(
+                run_id=self.current_run_id,
+                session_id=self.session_id,
+                task=self.task or "",
+                status=RunStatus.PAUSED,
+                steps_number=len(self.memory.steps),
+                steps=self.memory.steps,
+                context_view=view,
+                viewed_step_count=cursor,
+                token_usage=self.monitor.get_total_token_counts(),
+                timing=Timing(start_time=self._run_start_time or time.time()),
+                error="interrupted",
+            )
+        )
+
     def _run_stream(
         self, task: str, max_steps: int, images: list["PIL.Image.Image"] | None = None
     ) -> Generator[ActionStep | PlanningStep | FinalAnswerStep | ChatMessageStreamDelta]:
@@ -382,6 +480,9 @@ class MultiStepAgent(ABC):
         returned_final_answer = False
         while not returned_final_answer and self.step_number <= max_steps:
             if self.interrupt_switch:
+                # Checkpoint point ④: persist PAUSED before propagating, so a
+                # cancelled run is resumable instead of vanishing.
+                self._checkpoint_interrupted()
                 raise AgentError("Agent interrupted.", self.logger)
 
             # Run a planning step if scheduled
@@ -403,6 +504,9 @@ class MultiStepAgent(ABC):
                 )
                 self._finalize_step(planning_step)
                 self.memory.steps.append(planning_step)
+                if self.checkpoint_store is not None:
+                    self._append_checkpoint_step(planning_step)
+                    self._checkpoint_progress()
 
             # Start action step!
             action_step_start_time = time.time()
@@ -448,6 +552,9 @@ class MultiStepAgent(ABC):
                     )
                 self._finalize_step(action_step)
                 self.memory.steps.append(action_step)
+                if self.checkpoint_store is not None:
+                    self._append_checkpoint_step(action_step)
+                    self._checkpoint_progress()
                 yield action_step
                 self.step_number += 1
 
@@ -510,6 +617,77 @@ class MultiStepAgent(ABC):
         if not isinstance(memory_step, FinalAnswerStep):
             memory_step.timing.end_time = time.time()
         self.step_callbacks.callback(memory_step, agent=self)
+
+    # ------------------------------------------------------------------
+    # Persistence (M4)
+    # ------------------------------------------------------------------
+
+    def _build_session_state(self) -> SessionState:
+        """Assemble the session-level state from agent attributes (M4)."""
+        import pyagent
+
+        return SessionState(
+            session_id=self.session_id,
+            created_at=self.session_created_at,
+            context=self.state,
+            last_run_id=self.current_run_id,
+            metadata={
+                "agent_name": self.agent_name,
+                "model_id": getattr(self.model, "model_id", None),
+                "max_steps": self.max_steps,
+                "tools": sorted(self.tools.keys()),
+                "managed_agents": sorted(self.managed_agents.keys()),
+                "pyagent_version": pyagent.__version__,
+            },
+        )
+
+    def _current_view_and_cursor(self) -> tuple[View, int]:
+        """The rolling context view and its memory-consumption cursor.
+
+        The cursor is ALWAYS in memory.steps row units — it records how far
+        the event stream has been consumed into the view, and is unaffected
+        by condensation (a condensed view of 3 steps can have cursor 87).
+        """
+        if self._context_builder is not None:
+            return self._context_builder.view, self._context_builder._synced_step_count
+        # No context engine: the view is the full history, nothing condensed.
+        return View(steps=list(self.memory.steps)), len(self.memory.steps)
+
+    def _append_checkpoint_step(self, step: ActionStep | PlanningStep | TaskStep) -> None:
+        """Persist one event-stream row right after memory.steps.append.
+
+        The index is the row number (len-1 after append), NOT the loop step
+        number — planning steps occupy rows without occupying loop rounds.
+        """
+        self.checkpoint_store.append_step(
+            self.current_run_id, self.session_id, len(self.memory.steps) - 1, step
+        )
+
+    def _checkpoint_progress(self) -> None:
+        """Checkpoint point ②: after each step is finalized and appended.
+
+        Order matters: the steps row (data) is written by _append_checkpoint_step
+        before this run-row upsert (cursor), so a crash in between leaves a
+        cursor that UNDER-counts reality — never one pointing past existing rows.
+        """
+        if self.checkpoint_store is None or self.current_run_id is None:
+            return
+        view, cursor = self._current_view_and_cursor()
+        self.checkpoint_store.save_run(
+            RunState(
+                run_id=self.current_run_id,
+                session_id=self.session_id,
+                task=self.task or "",
+                status=RunStatus.RUNNING,
+                steps_number=len(self.memory.steps),
+                steps=self.memory.steps,
+                context_view=view,
+                viewed_step_count=cursor,
+                token_usage=self.monitor.get_total_token_counts(),
+                timing=Timing(start_time=self._run_start_time or time.time()),
+                error=None,
+            )
+        )
 
     def write_memory_to_messages(
         self,
@@ -820,6 +998,37 @@ class ToolCallingAgent(MultiStepAgent):
             memory_step.observations.rstrip("\n") if memory_step.observations else memory_step.observations
         )
 
+    def _checkpoint_tool_execution(
+        self,
+        call_id: str,
+        tool_name: str,
+        arguments: dict | str,
+        result: "ToolResult | None",
+        status: ToolExecutionStatus,
+    ) -> None:
+        """Checkpoint point ③: persist one tool call's lifecycle state.
+
+        First cut: a single row at the terminal state (the in-flight
+        EXECUTING row matters once side-effecting tools arrive in M5 — resume
+        then needs to know a call was cut mid-execution). Errors raised into
+        the loop are recorded as their own statuses so resume can distinguish
+        'already ran' from 'was rejected' from 'crashed'.
+        """
+        if self.checkpoint_store is None or self.current_run_id is None:
+            return
+        self.checkpoint_store.save_tool_execution(
+            ToolExecutionState(
+                call_id=call_id,
+                run_id=self.current_run_id,
+                tool_name=tool_name,
+                arguments=arguments,
+                status=status,
+                result=result,
+                timing=Timing(start_time=time.time()),
+            ),
+            step_number=self.step_number,
+        )
+
     def execute_tool_call(self, tool_name: str, arguments: dict[str, str] | str, call_id: str | None = None) -> Any:
         """Route a model-requested tool call through the tool runtime (M2).
 
@@ -829,23 +1038,54 @@ class ToolCallingAgent(MultiStepAgent):
         normalized ToolResult whose error we raise into the loop's error model.
         """
         arguments = self._substitute_state_variables(arguments)
+        effective_call_id = call_id or str(uuid.uuid4())
 
         if tool_name in self.managed_agents:
             tool = self.managed_agents[tool_name]
             try:
                 validate_tool_arguments(tool, arguments)
             except (ValueError, TypeError) as e:
+                if self.checkpoint_store is not None:
+                    self._checkpoint_tool_execution(
+                        effective_call_id, tool_name, arguments, None, ToolExecutionStatus.FAILED
+                    )
                 raise AgentToolCallError(str(e), self.logger) from e
             try:
-                return tool(**arguments) if isinstance(arguments, dict) else tool(arguments)
+                output = tool(**arguments) if isinstance(arguments, dict) else tool(arguments)
+                if self.checkpoint_store is not None:
+                    self._checkpoint_tool_execution(
+                        effective_call_id,
+                        tool_name,
+                        arguments,
+                        ToolResult(
+                            tool_name=tool_name, call_id=effective_call_id, output=output, duration=0.0
+                        ),
+                        ToolExecutionStatus.SUCCEEDED,
+                    )
+                return output
             except Exception as e:
+                if self.checkpoint_store is not None:
+                    self._checkpoint_tool_execution(
+                        effective_call_id, tool_name, arguments, None, ToolExecutionStatus.FAILED
+                    )
                 raise AgentToolExecutionError(
                     f"Error executing request to team member '{tool_name}' with arguments {str(arguments)}: {e}\n"
                     "Please try again or request to another team member",
                     self.logger,
                 ) from e
 
-        result = self.tool_dispatcher.dispatch(tool_name, arguments, call_id=call_id or "")
+        result = self.tool_dispatcher.dispatch(tool_name, arguments, call_id=effective_call_id)
+        if self.checkpoint_store is not None:
+            status = (
+                ToolExecutionStatus.DENIED
+                if result.denied
+                else ToolExecutionStatus.TIMEOUT
+                if result.timed_out
+                else ToolExecutionStatus.FAILED
+                if result.error is not None
+                else ToolExecutionStatus.SUCCEEDED
+            )
+            self._checkpoint_tool_execution(effective_call_id, tool_name, arguments, result, status)
         if result.error is not None:
             raise result.error
         return result.output
