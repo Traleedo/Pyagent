@@ -8,7 +8,13 @@ from .memory import (
     SystemPromptStep,
     TaskStep,
 )
-from .store import MemoryEntry, MemoryStore
+from .store import MemoryEntry, MemoryStore, SCOPE_PROJECT, SCOPE_SESSION
+from .tools import (
+    MemoryAddTool,
+    MemoryForgetTool,
+    MemorySearchTool,
+    make_memory_tools,
+)
 
 __all__ = [
     "MemoryStep",
@@ -21,4 +27,10 @@ __all__ = [
     "CallbackRegistry",
     "MemoryStore",
     "MemoryEntry",
+    "SCOPE_PROJECT",
+    "SCOPE_SESSION",
+    "MemoryAddTool",
+    "MemorySearchTool",
+    "MemoryForgetTool",
+    "make_memory_tools",
 ]

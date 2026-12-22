@@ -21,6 +21,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from pyagent.memory import MemoryStore  # noqa: E402
 from pyagent.model.models import OpenAIModel  # noqa: E402
 from pyagent.state import CheckpointStore  # noqa: E402
 
@@ -37,6 +38,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-steps", type=int, default=40)
     parser.add_argument("--no-mask", action="store_true", help="Disable the default context condenser.")
     parser.add_argument("--no-shell", action="store_true", help="Deny the shell tool via permissions.")
+    parser.add_argument("--no-memory", action="store_true", help="Disable long-term memory (M7).")
+    parser.add_argument("--list-memory", action="store_true", help="List persisted memories and exit.")
     parser.add_argument("--model-id", default=os.environ.get("PYAGENT_MODEL_ID", "deepseek-chat"))
     parser.add_argument("--api-base", default=os.environ.get("PYAGENT_API_BASE", "https://api.deepseek.com"))
     parser.add_argument("--quiet", action="store_true", help="Suppress the step-by-step console output.")
@@ -60,6 +63,19 @@ def main(argv: list[str] | None = None) -> int:
         store.close()
         return 0
 
+    memory_store = None
+    if not args.no_memory:
+        memory_store = MemoryStore(MemoryStore.default_path(workspace))
+        memory_store.set_up()
+        if args.list_memory:
+            entries = memory_store.list(scope="project")
+            if not entries:
+                print("(no memories)")
+            for e in entries:
+                print(f"[{e.memory_id[:8]}] {e.title}: {e.content[:80]}")
+            store.close(); memory_store.close()
+            return 0
+
     if not args.task and not args.resume:
         print("Provide --task or --resume RUN_ID (see --help).")
         store.close()
@@ -76,6 +92,7 @@ def main(argv: list[str] | None = None) -> int:
         workspace,
         model,
         checkpoint_store=store,
+        memory_store=memory_store,
         condenser=None if args.no_mask else default_condenser(),
         max_steps=args.max_steps,
         allow_shell=not args.no_shell,

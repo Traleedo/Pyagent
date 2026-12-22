@@ -8,7 +8,9 @@ from pathlib import Path
 from pyagent.context import CondenserBase, MaskingCondenser
 from pyagent.context.tokens import content_text
 from pyagent.core.monitor import AgentLogger, LogLevel
+from pyagent.memory import MemoryStore, SCOPE_PROJECT, make_memory_tools
 from pyagent.model.models import BaseModel
+from pyagent.model.schema import ChatMessage, MessageRole
 from pyagent.runtime.agents import ToolCallingAgent
 from pyagent.runtime.schema import PromptTemplates
 from pyagent.state import CheckpointStore
@@ -106,9 +108,12 @@ def build_coding_agent(
     strict_completion: bool = True,
     final_answer_checks: list | None = None,
     shell_approval_handler=None,
+    memory_store: MemoryStore | None = None,
+    auto_extract_memories: bool = True,
+    memory_max_entries: int = 50,
     verbosity_level: LogLevel = LogLevel.INFO,
     logger: AgentLogger | None = None,
-) -> ToolCallingAgent:
+) -> "CodingAgent":
     """Assemble a coding agent over ``workspace`` from framework parts.
 
     Tools: read/write/list/glob/grep/edit (+shell when allowed). The shell is
@@ -120,6 +125,12 @@ def build_coding_agent(
     the built-in gates; ``final_answer_checks`` overrides them with a custom
     list; both disabled (strict_completion=False, no override) means any
     no-tool-call reply terminates the run unchecked.
+
+    ``memory_store`` (M7) attaches long-term memory: project memories are
+    injected into the system prompt, memory_add/search/forget tools are
+    registered, and (``auto_extract_memories=True``) each completed run
+    distills 0-3 durable facts into the store, trimmed to
+    ``memory_max_entries``.
     """
     sandbox = WorkspaceSandbox(workspace)
 
@@ -150,7 +161,7 @@ def build_coding_agent(
     if final_answer_checks is None:
         final_answer_checks = default_final_answer_checks() if strict_completion else None
 
-    return ToolCallingAgent(
+    return CodingAgent(
         tools=tools,
         model=model,
         prompt_templates=coding_prompt_templates(sandbox.root),
@@ -163,6 +174,9 @@ def build_coding_agent(
         checkpoint_store=checkpoint_store,
         session_id=session_id,
         final_answer_checks=final_answer_checks,
+        memory_store=memory_store,
+        auto_extract_memories=auto_extract_memories,
+        memory_max_entries=memory_max_entries,
         verbosity_level=verbosity_level,
         logger=logger,
     )
@@ -228,6 +242,109 @@ def _changes_must_be_verified(final_answer, memory, agent) -> bool:
 def default_final_answer_checks() -> list:
     """Quality gates applied to every would-be final answer (strict mode)."""
     return [_final_answer_not_a_plan, _changes_must_be_verified]
+
+
+_EXTRACTION_PROMPT = """Review the task and the steps above. Extract 0-3 durable, project-level facts or lessons worth remembering for FUTURE tasks (conventions, root causes, environment quirks, operator preferences).
+
+Reply with at most 3 lines, each formatted exactly:
+- Title: fact text
+
+If nothing is worth remembering long-term, reply with exactly: NONE"""
+
+
+_REPLY_NONE = "NONE"
+
+
+class CodingAgent(ToolCallingAgent):
+    """ToolCallingAgent + long-term memory (M7).
+
+    - Startup injection: project memories are rendered into the system prompt
+      (re-rendered every run, so newly saved facts appear immediately).
+    - Self-service memory tools (memory_add/search/forget) let the model
+      record and recall facts during the run.
+    - Post-run extraction (M7.3): after a successful non-streaming run, one
+      extra model call distills 0-3 durable facts into the store, and the
+      memory is trimmed to ``memory_max_entries`` (oldest non-protected go
+      first) so it cannot grow without bound.
+    """
+
+    def __init__(
+        self,
+        *,
+        memory_store: MemoryStore | None = None,
+        auto_extract_memories: bool = True,
+        memory_max_entries: int = 50,
+        **kwargs,
+    ):
+        self.memory_store = memory_store
+        self.auto_extract_memories = auto_extract_memories and memory_store is not None
+        self.memory_max_entries = memory_max_entries
+        super().__init__(**kwargs)
+        if memory_store is not None:
+            # Registered after super().__init__: run() re-renders the system
+            # prompt at every start, so the tools list includes them where it
+            # matters (the prompt the model actually sees).
+            for tool in make_memory_tools(memory_store):
+                self.tool_registry.register(tool)
+            self.tools = self.tool_registry.tools
+
+    def initialize_system_prompt(self) -> str:
+        prompt = super().initialize_system_prompt()
+        if self.memory_store is not None:
+            rendered = self.memory_store.render_for_context(
+                self.memory_store.list(scope=SCOPE_PROJECT)
+            )
+            if rendered:
+                prompt += "\n\n" + rendered
+        return prompt
+
+    def run(self, *args, **kwargs):
+        result = super().run(*args, **kwargs)
+        # stream=True returns a live generator: extraction would race the
+        # consumer, so it only runs on the drained (non-streaming) path.
+        if kwargs.get("stream") or not self.auto_extract_memories:
+            return result
+        try:
+            self._extract_memories_from_last_run()
+            self._trim_memories()
+        except Exception as e:  # extraction is best-effort; never poison the result
+            self.logger.log(
+                f"[memory] auto-extraction skipped: {type(e).__name__}: {e}", level=LogLevel.DEBUG
+            )
+        return result
+
+    def _extract_memories_from_last_run(self) -> None:
+        messages = self.write_memory_to_messages()
+        messages.append(
+            ChatMessage(role=MessageRole.USER, content=_EXTRACTION_PROMPT)
+        )
+        response = self.model.generate(messages)
+        text = content_text(response.content)
+        if text.strip().upper() == _REPLY_NONE or not text.strip():
+            return
+        stored = 0
+        for line in text.splitlines():
+            line = line.strip()
+            if not line.startswith("- ") or ": " not in line:
+                continue
+            title, content = line[2:].split(": ", 1)
+            try:
+                self.memory_store.add(SCOPE_PROJECT, title.strip()[:80], content.strip())
+                stored += 1
+            except ValueError as e:  # over-limit / read-only: skip, keep extracting
+                self.logger.log(f"[memory] skipped entry: {e}", level=LogLevel.DEBUG)
+        if stored:
+            self.logger.log(f"[memory] auto-extracted {stored} memories.", level=LogLevel.INFO)
+
+    def _trim_memories(self) -> None:
+        entries = self.memory_store.list(scope=SCOPE_PROJECT)
+        excess = entries[self.memory_max_entries:]  # list is newest-first
+        for entry in excess:
+            if not entry.read_only:
+                try:
+                    self.memory_store.forget(entry.memory_id)
+                except ValueError:
+                    pass
 
 
 __all__ = [
