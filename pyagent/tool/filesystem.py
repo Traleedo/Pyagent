@@ -234,6 +234,12 @@ class ShellTool(_WorkspaceTool):
     ``shell=True``. The runtime's ToolExecutor timeout still applies on top;
     the subprocess-level timeout here kills the child process itself. Output
     is head+tail bounded so a chatty build cannot flood the context.
+
+    Destructive commands are NOT blocked here: detection lives in
+    :func:`scan_dangerous_shell_command` and is enforced by the factory as a
+    NEEDS_APPROVAL permission rule (M2), so rejections come back to the model
+    as structured permission feedback and an operator can approve specific
+    runs via an approval handler.
     """
 
     def __init__(self, sandbox: WorkspaceSandbox, timeout: float = 60.0):
@@ -278,3 +284,62 @@ class ShellTool(_WorkspaceTool):
             omitted = len(text) - len(head) - len(tail)
             text = f"{head}\n[... {omitted} characters omitted ...]\n{tail}"
         return text
+
+
+# ---------------------------------------------------------------------------
+# Dangerous-command scanning (M5.3): enforced as a NEEDS_APPROVAL permission
+# rule by the coding-agent factory, not inside the tool — rejection must be
+# permission feedback (model-correctable), not an execution error.
+# ---------------------------------------------------------------------------
+
+#: Cross-segment rules: searched on the WHOLE command (chaining context matters:
+#: ``curl ... | sh`` loses its pipe when segments are split).
+SHELL_DANGEROUS_FULL_RULES: list[tuple[str, str]] = [
+    (r"\|\s*(ba)?sh\b", "pipe into shell (curl ... | sh pattern)"),
+    (r"\biex\b|\binvoke-expression\b", "powershell expression execution"),
+    (r"powershell[^;&|]*-enc(odedcommand)?\b", "encoded powershell execution"),
+    (r"\bcertutil\b[^;&|]*-urlcache", "certutil download"),
+    (r"\bbitsadmin\b[^;&|]*/transfer", "bitsadmin download"),
+    (r"\bdd\b[^;&|]*of=/dev/", "raw device write (dd of=/dev/...)"),
+    (r"(>|1?>)\s*/dev/(sd|nvme|hd)", "raw device redirect"),
+    (r"(>|1?>)\s*[c-z]:\\(windows|program files)", "system directory overwrite"),
+    (r"\bmkfs\b|\bfdisk\b|\bdiskpart\b", "disk formatting/partitioning"),
+    (r"\brm\b[^;&|]*\*", "wildcard delete (rm *)"),
+    (r":\(\)\{.*\};:", "fork bomb"),
+]
+
+#: Segment-anchored rules: matched at the START of a chained segment (so
+#: ``pytest --format=x`` is not mistaken for the ``format`` disk command).
+SHELL_DANGEROUS_SEGMENT_RULES: list[tuple[str, str]] = [
+    (r"(rm|del|erase)\b.*(\s-[a-z]*[rf]|--recursive|--force|/f|/s|/q|\*)", "recursive/forced delete"),
+    (r"^(rd|rmdir)\b", "recursive windows delete (rd /s)"),
+    (r"^format\b", "disk format"),
+    (r"^shutdown\b|^restart-computer\b", "system power control"),
+    (r"^sudo\b", "privilege escalation (sudo)"),
+    (r"^reg\s+add\b", "registry modification (reg add)"),
+    (r"^schtasks\b", "scheduled task creation"),
+    (r"^net\s+(user|localgroup)\b", "account management"),
+    (r"^taskkill\b", "forced process kill (taskkill)"),
+]
+
+
+def scan_dangerous_shell_command(command: str) -> str | None:
+    """Return the reason a shell command is considered dangerous, else None.
+
+    Cross-segment rules run on the whole command; segment rules are anchored
+    to the start of each chained segment (``;`` ``&&`` ``||`` ``|`` ``&`` and
+    newlines split). Case-insensitive heuristic: treat it as an approval gate,
+    not a wall — the sandbox and OS permissions remain the real boundaries.
+    """
+    lowered = command.lower()
+    for pattern, reason in SHELL_DANGEROUS_FULL_RULES:
+        if re.search(pattern, lowered):
+            return reason
+    for segment in re.split(r"[;|&\r\n]+", lowered):
+        seg = segment.strip()
+        if not seg:
+            continue
+        for pattern, reason in SHELL_DANGEROUS_SEGMENT_RULES:
+            if re.search(pattern, seg):
+                return reason
+    return None

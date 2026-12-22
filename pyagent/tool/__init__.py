@@ -14,6 +14,7 @@ from .filesystem import (
     ShellTool,
     WorkspaceSandbox,
     WriteFileTool,
+    scan_dangerous_shell_command,
 )
 
 __all__ = [
@@ -35,4 +36,5 @@ __all__ = [
     "GrepTool",
     "EditFileTool",
     "ShellTool",
+    "scan_dangerous_shell_command",
 ]

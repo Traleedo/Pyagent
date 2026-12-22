@@ -17,12 +17,14 @@ from pyagent.tool import (
     GlobTool,
     GrepTool,
     ListDirTool,
+    PermissionDecision,
     PermissionManager,
     ReadFileTool,
     ShellTool,
     Tool,
     WorkspaceSandbox,
     WriteFileTool,
+    scan_dangerous_shell_command,
 )
 
 #: The {{WORKSPACE_PATH}} token is substituted with the real root (plain
@@ -81,6 +83,14 @@ def coding_prompt_templates(workspace_root: Path) -> PromptTemplates:
     )
 
 
+def _shell_dangerous_matcher(tool_name, tool, arguments) -> bool:
+    """Permission matcher: destructive shell commands need operator approval."""
+    if tool_name != "shell":
+        return False
+    command = arguments.get("command", "") if isinstance(arguments, dict) else str(arguments)
+    return scan_dangerous_shell_command(command) is not None
+
+
 def build_coding_agent(
     workspace: str | Path,
     model: BaseModel,
@@ -95,6 +105,7 @@ def build_coding_agent(
     instructions: str | None = None,
     strict_completion: bool = True,
     final_answer_checks: list | None = None,
+    shell_approval_handler=None,
     verbosity_level: LogLevel = LogLevel.INFO,
     logger: AgentLogger | None = None,
 ) -> ToolCallingAgent:
@@ -126,7 +137,15 @@ def build_coding_agent(
 
     permission_manager = PermissionManager()
     if not allow_shell:
+        # Total shell ban: DENY first so it wins over the approval rule below.
         permission_manager.deny("shell")
+    else:
+        # Destructive commands (rm -rf, format, curl|sh, ...) require operator
+        # approval. With no approval handler configured this FAILS CLOSED:
+        # the model gets a structured denial instead of the command running.
+        permission_manager.add_rule(_shell_dangerous_matcher, PermissionDecision.NEEDS_APPROVAL)
+        if shell_approval_handler is not None:
+            permission_manager.approval_handler = shell_approval_handler
 
     if final_answer_checks is None:
         final_answer_checks = default_final_answer_checks() if strict_completion else None
