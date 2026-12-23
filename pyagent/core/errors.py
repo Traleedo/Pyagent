@@ -116,3 +116,10 @@ class PermissionDeniedError(ToolError, AgentError):
 
 class NoCondensationAvailableException(AgentError):
     """No Condensation Available"""
+
+class WorkflowValidationError(PyAgentError):
+    """A workflow definition is invalid (cycles, dangling references, bad nodes)."""
+
+
+class AgentDefinitionError(PyAgentError):
+    """A multi-agent registration is invalid (duplicate name, missing identity)."""
