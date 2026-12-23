@@ -23,6 +23,7 @@ import queue
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -116,15 +117,24 @@ class EventBroker:
         with self._lock:
             return self._seqs.get(channel, 0)
 
-    def publish(self, channel: str, event: Event) -> Event:
-        """Stamp seq/ts, buffer, fan out. Services persist THIS object before
-        publishing — keep that order."""
+    def publish(self, channel: str, event: Event, on_seq: Callable[[], None] | None = None) -> Event:
+        """Stamp seq/ts, buffer, fan out.
+
+        ``on_seq`` runs INSIDE the lock right after stamping — the hook where
+        services persist the event BEFORE any subscriber receives it (the
+        replay contract: DB rows always cover seq ≤ what a client may have
+        already seen)."""
         with self._lock:
             seq = self._seqs.get(channel, 0) + 1
             self._seqs[channel] = seq
             event.seq = seq
             event.ts = time.time()
             self._buffers.setdefault(channel, deque(maxlen=self.BUFFER_SIZE)).append(event)
+            if on_seq is not None:
+                try:
+                    on_seq(seq)
+                except Exception:
+                    pass  # persistence failure must not block fanout
             subscribers = list(self._subs.get(channel, ()))
         for sub in subscribers:
             sub.queue.put_nowait(event)

@@ -11,7 +11,9 @@ import { clear, h, modal, toast } from "./ui.js";
 import * as chatView from "./views/chat_view.js";
 import * as agentsView from "./views/agents_view.js";
 import * as workflowsView from "./views/workflows_view.js";
+import * as workflowEditor from "./views/workflow_editor.js";
 import * as tasksView from "./views/tasks_view.js";
+import * as executionsView from "./views/execution_view.js";
 import * as pluginsView from "./views/plugins_view.js";
 import * as settingsView from "./views/settings_view.js";
 
@@ -19,7 +21,9 @@ const VIEWS = {
   chat: chatView,
   agents: agentsView,
   workflows: workflowsView,
+  workflow_edit: workflowEditor,
   tasks: tasksView,
+  executions: executionsView,
   plugins: pluginsView,
   settings: settingsView,
 };

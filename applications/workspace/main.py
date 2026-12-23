@@ -24,6 +24,7 @@ from .services.agent_factory import AgentFactory
 from .services.chat_service import ChatService
 from .services.model_factory import ModelFactory
 from .services.plugin_service import PluginService
+from .services.workflow_service import WorkflowService
 from .store import WorkspaceStore
 
 logger = logging.getLogger("workspace")
@@ -61,6 +62,9 @@ def create_app() -> FastAPI:
     )
     app.state.chat_service = ChatService(store, app.state.broker, app.state.agent_factory,
                                          plugin_service=app.state.plugin_service)
+    app.state.workflow_service = WorkflowService(store, app.state.broker,
+                                                 agent_factory=app.state.agent_factory,
+                                                 plugin_service=app.state.plugin_service)
     # Plugin registry changes → hot-register new tools into running agents.
     app.state.plugin_service.on_change(app.state.chat_service.hot_refresh_tools)
 

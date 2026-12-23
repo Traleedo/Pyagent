@@ -57,9 +57,17 @@ function defCard(def) {
       h("span", {}, `更新于 ${fmtTime(def.updated_at)}`),
       h("span", { class: "grow" }),
       h("button", {
-        class: "btn sm", onclick: () =>
-          toast("可视化编辑器在 Phase 5 交付（节点画布 + 属性面板）"),
+        class: "btn sm primary",
+        onclick: () => { location.hash = `#/workflow_edit/${def.definition_id}`; },
       }, "编辑"),
+      h("button", {
+        class: "btn sm", onclick: async () => {
+          try {
+            await api.post(`/api/workflows/${def.definition_id}/instances`, {});
+            toast("实例已创建，去 Tasks 页运行", "success");
+          } catch (e) { toast(String(e.message || e), "error"); }
+        },
+      }, "实例化"),
       h("button", {
         class: "btn ghost icon-only sm", title: "删除", html: icons.trash,
         onclick: async () => {
