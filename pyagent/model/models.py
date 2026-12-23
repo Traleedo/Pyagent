@@ -32,6 +32,26 @@ RETRY_JITTER = True
 STRUCTURED_GENERATION_PROVIDERS = ["cerebras", "fireworks-ai"]
 
 
+def _cached_tokens_from_usage(usage) -> int:
+    """Extract cached prompt tokens from an OpenAI-compatible usage object.
+
+    OpenAI reports ``prompt_tokens_details.cached_tokens``; DeepSeek reports
+    ``prompt_cache_hit_tokens``. Defensive chains: anything missing or None
+    means "not reported" -> 0.
+    """
+    for reader in (
+        lambda: usage.prompt_tokens_details.cached_tokens,
+        lambda: usage.prompt_cache_hit_tokens,
+    ):
+        try:
+            value = reader()
+        except AttributeError:
+            continue
+        if value:
+            return int(value)
+    return 0
+
+
 def is_rate_limit_error(exception: BaseException) -> bool:
     """Check if the exception is a rate limit error."""
     error_str = str(exception).lower()
@@ -110,10 +130,12 @@ def agglomerate_stream_deltas(
     accumulated_content = ""
     total_input_tokens = 0
     total_output_tokens = 0
+    total_cached_tokens = 0
     for stream_delta in stream_deltas:
         if stream_delta.token_usage:
             total_input_tokens += stream_delta.token_usage.input_tokens
             total_output_tokens += stream_delta.token_usage.output_tokens
+            total_cached_tokens += getattr(stream_delta.token_usage, "cached_tokens", 0) or 0
         if stream_delta.content:
             accumulated_content += stream_delta.content
         if stream_delta.tool_calls:
@@ -158,6 +180,7 @@ def agglomerate_stream_deltas(
         token_usage=TokenUsage(
             input_tokens=total_input_tokens,
             output_tokens=total_output_tokens,
+            cached_tokens=total_cached_tokens,
         ),
     )
 class BaseModel:
@@ -523,7 +546,11 @@ class ApiModel(BaseModel):
         """Build the single stream delta that reports a streamed request's token usage."""
         return ChatMessageStreamDelta(
             content="",
-            token_usage=TokenUsage(input_tokens=usage.prompt_tokens, output_tokens=usage.completion_tokens),
+            token_usage=TokenUsage(
+                input_tokens=usage.prompt_tokens,
+                output_tokens=usage.completion_tokens,
+                cached_tokens=_cached_tokens_from_usage(usage),
+            ),
         )
 
     def create_client(self):
@@ -660,6 +687,7 @@ class OpenAIModel(ApiModel):
             token_usage=TokenUsage(
                 input_tokens=response.usage.prompt_tokens,
                 output_tokens=response.usage.completion_tokens,
+                cached_tokens=_cached_tokens_from_usage(response.usage),
             )
             if getattr(response, "usage", None) is not None
             else None,

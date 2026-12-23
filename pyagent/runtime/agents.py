@@ -138,6 +138,7 @@ class MultiStepAgent(ABC):
         token_budget: TokenBudget | None = None,
         checkpoint_store: CheckpointStore | None = None,
         session_id: str | None = None,
+        tools_whitelist: set[str] | None = None,
         logger: AgentLogger | None = None,
     ):
         self.agent_name = self.__class__.__name__
@@ -170,6 +171,11 @@ class MultiStepAgent(ABC):
         # covers tools AND managed agents, and must fire before the registry
         # would raise its own ToolDefinitionError.
         self._validate_tools_and_managed_agents(tools, managed_agents)
+        if tools_whitelist is not None:
+            # Role-based tool subsets (M8 workers): remove anything outside the
+            # whitelist from the tools list BEFORE registration so the registry,
+            # permissions and prompt all reflect the reduced surface.
+            tools = [t for t in tools if t.name in tools_whitelist]
         self._setup_tools(tools, add_base_tools)
 
         self.task: str | None = None

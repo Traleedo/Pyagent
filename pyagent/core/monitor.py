@@ -16,10 +16,17 @@ from ..utils import sanitize_for_rich
 class TokenUsage:
     """
     Contains the token usage information for a given step or run.
+
+    ``cached_tokens`` counts input tokens served from the provider's prompt
+    cache (0 when the provider does not report it). In multi-step runs every
+    step resends the full context, so this field is the honest measure of
+    what caching actually saves — the data behind the prompt-caching
+    argument (M9.1).
     """
 
     input_tokens: int
     output_tokens: int
+    cached_tokens: int = 0
     total_tokens: int = field(init=False)
 
     def __post_init__(self):
@@ -29,6 +36,7 @@ class TokenUsage:
         return {
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
+            "cached_tokens": self.cached_tokens,
             "total_tokens": self.total_tokens,
         }
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyagent"
-version = "0.0.1"
+version = "0.1.0"
 description = "A modular Python Agent Runtime & Framework"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -17,10 +17,19 @@ dependencies = [
 [project.optional-dependencies]
 openai = ["openai>=1.40"]
 vllm = ["vllm>=0.5"]
+# Official MCP SDK backend (SdkStdioTransport). Optional by design: the
+# zero-dependency StdioMcpTransport always works. Recent SDK majors need
+# Python >= 3.11; pip resolves an older compatible SDK otherwise.
+mcp = ["mcp>=1.0"]
+# FastAPI service wrapper (applications/coding_agent/service.py, M9.5).
+service = ["fastapi>=0.110", "uvicorn>=0.31"]
 dev = ["pytest>=8.0"]
 
+[project.scripts]
+pyagent = "applications.coding_agent.cli:main"
+
 [tool.setuptools.packages.find]
-include = ["pyagent*"]
+include = ["pyagent*", "applications*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

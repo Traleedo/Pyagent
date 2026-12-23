@@ -153,3 +153,53 @@ class TestAutoExtraction:
         )
         agent.run(task="no auto")
         assert store.list(scope="project") == []
+
+
+class TestBlackboard:
+    """M8.3: workers sharing one MemoryStore form a blackboard — facts written
+    by worker A are visible to a FRESH worker B (process-boundary simulation)."""
+
+    def test_fact_written_by_worker_a_visible_to_worker_b(self, workspace, tmp_path):
+        shared = MemoryStore(tmp_path / "blackboard.db")
+        shared.set_up()
+
+        def tool_call(name, arguments, call_id="c1"):
+            return ChatMessage(
+                role=MessageRole.ASSISTANT,
+                content=None,
+                tool_calls=[{"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}],
+            )
+
+        # Worker A discovers a fact and records it on the blackboard.
+        model_a = FakeModel(
+            [
+                tool_call(
+                    "memory_add",
+                    {"title": "api shape", "content": "the API returns paginated lists"},
+                    call_id="m1",
+                ),
+                ChatMessage(role=MessageRole.ASSISTANT, content="fact recorded"),
+            ]
+        )
+        agent_a = build_coding_agent(
+            workspace, model_a, memory_store=shared,
+            tools_whitelist={"memory_add", "memory_search", "memory_forget"},
+        )
+        agent_a.run(task="record what you learned")
+
+        # Worker B is a FRESH instance over the same store (new process).
+        model_b = FakeModel([ChatMessage(role=MessageRole.ASSISTANT, content="acknowledged")])
+        agent_b = build_coding_agent(
+            workspace, model_b, memory_store=shared,
+            tools_whitelist={"memory_add", "memory_search", "memory_forget"},
+        )
+        injected = agent_b.system_prompt
+        assert "### api shape" in injected
+        assert "paginated lists" in injected  # B knows it without being told
+
+    def test_tools_whitelist_reduces_worker_surface(self, workspace):
+        agent = build_coding_agent(
+            workspace, FakeModel(),
+            tools_whitelist={"read_file", "grep"},
+        )
+        assert set(agent.tools) == {"read_file", "grep"}

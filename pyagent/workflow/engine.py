@@ -25,7 +25,7 @@ from typing import Any
 
 from ..core.errors import WorkflowValidationError
 from ..tool import ToolDispatcher, ToolRegistry
-from ..utils import populate_template
+from ..utils import render_state_template
 from .graph import Graph, topological_levels, validate_workflow
 from .schema import NODE_CONDITION, NODE_TOOL, WorkflowSpec
 from .store import WorkflowState, WorkflowStore
@@ -183,10 +183,7 @@ class WorkflowEngine:
         for attempt in range(node.retries + 1):
             try:
                 arguments = {
-                    key: populate_template(
-                        value,
-                        {"outputs": state["outputs"], "inputs": state["inputs"]},
-                    )
+                    key: render_state_template(value, state)  # dot→bracket: kebab ids break jinja
                     for key, value in node.arguments.items()
                 }
                 result = self.dispatcher.dispatch(
