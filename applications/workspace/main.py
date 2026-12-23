@@ -18,8 +18,11 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import config
-from .api import routes_core, routes_workflows
+from .api import routes_chat, routes_core, routes_workflows
 from .events import EventBroker
+from .services.agent_factory import AgentFactory
+from .services.chat_service import ChatService
+from .services.model_factory import ModelFactory
 from .store import WorkspaceStore
 
 logger = logging.getLogger("workspace")
@@ -33,22 +36,32 @@ def create_app() -> FastAPI:
         )
         yield
         with suppress(Exception):
+            app.state.agent_factory.close()
+        with suppress(Exception):
             app.state.store.close()
 
     app = FastAPI(title="PyAgent Workspace", version="0.1.0", lifespan=lifespan)
 
-    # Shared state: metadata store + event broker + configs. Services added
-    # in later phases (chat/plugin/workflow) attach here the same way.
+    # Shared state: metadata store + event broker + services.
     app.state.store = WorkspaceStore(config.metadata_db_path())
     app.state.store.set_up()
     app.state.broker = EventBroker()
     app.state.model_config = config.ModelConfig.from_env()
     app.state.server_config = config.ServerConfig.from_env()
+    app.state.model_factory = ModelFactory()
+    store = app.state.store
+    app.state.agent_factory = AgentFactory(
+        app.state.model_factory,
+        load_agent_rows=lambda ids: [a for a in (store.get_agent(i) for i in ids) if a],
+    )
+    app.state.chat_service = ChatService(store, app.state.broker, app.state.agent_factory)
+    # Later phases (plugin/workflow services) attach here the same way.
 
     _seed_first_run(app)
 
     app.include_router(routes_core.router)
     app.include_router(routes_workflows.router)
+    app.include_router(routes_chat.router)
 
     @app.get("/", include_in_schema=False)
     def index():

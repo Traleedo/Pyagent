@@ -22,6 +22,7 @@ import json
 import queue
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -35,6 +36,7 @@ TOOL_STARTED = "tool_started"
 TOOL_COMPLETED = "tool_completed"
 TOOL_FAILED = "tool_failed"
 AGENT_HANDOFF = "agent_handoff"
+AGENT_HANDOFF_COMPLETED = "agent_handoff_completed"
 STEP_COMPLETED = "step_completed"
 RUN_COMPLETED = "run_completed"
 RUN_FAILED = "run_failed"
@@ -93,15 +95,20 @@ def execution_channel(execution_id: str) -> str:
 class EventBroker:
     """In-process pub/sub with per-channel monotonic sequence numbers.
 
-    Channels are lazily created and garbage-collected when their last
-    subscriber leaves and no live run holds them. Publishing never blocks:
-    each subscriber owns an unbounded queue (slow UI clients must not stall
-    an agent run).
+    Every channel keeps a bounded replay buffer: a subscriber may attach with
+    ``since_seq`` and receive everything it missed before the live stream —
+    so the client can open the SSE connection before (or while) a run starts
+    without losing early events. Publishing never blocks: each subscriber
+    owns an unbounded queue (slow UI clients must not stall an agent run).
     """
 
+    BUFFER_SIZE = 800
+
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        # RLock: _unsubscribe re-enters current_seq while holding the lock.
+        self._lock = threading.RLock()
         self._seqs: dict[str, int] = {}
+        self._buffers: dict[str, deque[Event]] = {}
         self._subs: dict[str, list["Subscription"]] = {}
 
     # ------------------------------------------------------------------
@@ -110,23 +117,30 @@ class EventBroker:
             return self._seqs.get(channel, 0)
 
     def publish(self, channel: str, event: Event) -> Event:
-        """Stamp seq/ts and fan out. Returns the stamped event (services
-        persist THIS object, then publish — keep that order)."""
+        """Stamp seq/ts, buffer, fan out. Services persist THIS object before
+        publishing — keep that order."""
         with self._lock:
             seq = self._seqs.get(channel, 0) + 1
             self._seqs[channel] = seq
             event.seq = seq
             event.ts = time.time()
+            self._buffers.setdefault(channel, deque(maxlen=self.BUFFER_SIZE)).append(event)
             subscribers = list(self._subs.get(channel, ()))
         for sub in subscribers:
             sub.queue.put_nowait(event)
         return event
 
     # ------------------------------------------------------------------
-    def subscribe(self, channel: str) -> "Subscription":
+    def subscribe(self, channel: str, since_seq: int = 0) -> "Subscription":
+        """Attach a queue; under the same lock, backfill buffered events with
+        ``seq > since_seq`` so nothing between snapshot and attach is lost."""
         sub = Subscription(self, channel)
         with self._lock:
             self._subs.setdefault(channel, []).append(sub)
+            buffer = self._buffers.get(channel, ())
+            for event in buffer:
+                if event.seq > since_seq:
+                    sub.queue.put_nowait(event)
         return sub
 
     def _unsubscribe(self, sub: "Subscription") -> None:
