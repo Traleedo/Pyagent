@@ -1,0 +1,123 @@
+/* ============================================================
+   PyAgent Workspace — design tokens (dark theme first)
+   ============================================================ */
+
+:root, [data-theme="dark"] {
+  color-scheme: dark;
+
+  /* surfaces */
+  --bg-0: #0b0f17;          /* app background (deepest) */
+  --bg-1: #101623;          /* sidebar / panels */
+  --bg-2: #151d2e;          /* cards, inputs */
+  --bg-3: #1b2536;          /* hover / raised */
+  --bg-4: #223049;          /* active / pressed */
+
+  --border-0: #1e293b;
+  --border-1: #2a3a55;
+
+  /* text */
+  --text-0: #e8eef7;
+  --text-1: #9aa8bd;
+  --text-2: #64748b;
+
+  /* accents */
+  --accent: #5b9dff;
+  --accent-hover: #79b0ff;
+  --accent-dim: rgba(91, 157, 255, 0.14);
+  --accent-contrast: #0b1220;
+
+  --success: #3fb950;
+  --success-dim: rgba(63, 185, 80, 0.15);
+  --danger: #f56363;
+  --danger-dim: rgba(245, 99, 99, 0.14);
+  --warning: #d9a021;
+  --warning-dim: rgba(217, 160, 33, 0.15);
+  --purple: #b18cff;
+  --purple-dim: rgba(177, 140, 255, 0.15);
+  --teal: #2dd4bf;
+  --teal-dim: rgba(45, 212, 191, 0.14);
+
+  /* chat bubbles */
+  --bubble-user: #1d3050;
+  --bubble-agent: #16202f;
+
+  /* tool states */
+  --st-pending: #64748b;
+  --st-running: #5b9dff;
+  --st-success: #3fb950;
+  --st-failed: #f56363;
+  --st-cancelled: #d9a021;
+
+  /* geometry */
+  --radius-s: 6px;
+  --radius-m: 10px;
+  --radius-l: 14px;
+  --sidebar-w: 248px;
+  --context-w: 336px;
+  --topbar-h: 52px;
+
+  --shadow-1: 0 1px 3px rgba(0, 0, 0, 0.35);
+  --shadow-2: 0 8px 28px rgba(0, 0, 0, 0.45);
+
+  --font-ui: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", Consolas, "JetBrains Mono", monospace;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-0: #f5f7fb;
+  --bg-1: #ffffff;
+  --bg-2: #ffffff;
+  --bg-3: #eef2f9;
+  --bg-4: #e2e9f5;
+
+  --border-0: #e3e9f2;
+  --border-1: #cbd6e6;
+
+  --text-0: #17202e;
+  --text-1: #4d5c74;
+  --text-2: #8595ac;
+
+  --accent: #2f6fed;
+  --accent-hover: #2559c8;
+  --accent-dim: rgba(47, 111, 237, 0.10);
+  --accent-contrast: #ffffff;
+
+  --bubble-user: #dbe9ff;
+  --bubble-agent: #f1f4f9;
+
+  --shadow-1: 0 1px 3px rgba(23, 32, 46, 0.10);
+  --shadow-2: 0 8px 28px rgba(23, 32, 46, 0.14);
+}
+
+/* ============================================================
+   Base
+   ============================================================ */
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  font-family: var(--font-ui);
+  font-size: 14px;
+  color: var(--text-0);
+  background: var(--bg-0);
+  -webkit-font-smoothing: antialiased;
+}
+
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: var(--border-1);
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover { background-color: var(--text-2); }
+
+a { color: var(--accent); text-decoration: none; }
+code, pre, .mono { font-family: var(--font-mono); }
+
+::selection { background: var(--accent-dim); }

@@ -1,0 +1,96 @@
+"""FastAPI application factory + entry point for the PyAgent Workspace.
+
+Run from the repo root (no install needed):
+
+    python -m applications.workspace.main
+
+Then open http://127.0.0.1:8787 — the SPA is served from ``static/`` with no
+build step. pyagent stays untouched: this layer only composes it.
+"""
+
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager, suppress
+
+from fastapi import FastAPI
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import config
+from .api import routes_core, routes_workflows
+from .events import EventBroker
+from .store import WorkspaceStore
+
+logger = logging.getLogger("workspace")
+
+
+def create_app() -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        logger.info(
+            "workspace ready at http://%s:%s", app.state.server_config.host, app.state.server_config.port
+        )
+        yield
+        with suppress(Exception):
+            app.state.store.close()
+
+    app = FastAPI(title="PyAgent Workspace", version="0.1.0", lifespan=lifespan)
+
+    # Shared state: metadata store + event broker + configs. Services added
+    # in later phases (chat/plugin/workflow) attach here the same way.
+    app.state.store = WorkspaceStore(config.metadata_db_path())
+    app.state.store.set_up()
+    app.state.broker = EventBroker()
+    app.state.model_config = config.ModelConfig.from_env()
+    app.state.server_config = config.ServerConfig.from_env()
+
+    _seed_first_run(app)
+
+    app.include_router(routes_core.router)
+    app.include_router(routes_workflows.router)
+
+    @app.get("/", include_in_schema=False)
+    def index():
+        return FileResponse(config.static_dir() / "index.html")
+
+    # Mounted last so /api routes always win. URL /static/x → file static/x.
+    app.mount("/static", StaticFiles(directory=config.static_dir()), name="static")
+
+    @app.exception_handler(Exception)
+    async def unhandled(request, exc):  # pragma: no cover - safety net
+        logger.exception("unhandled error on %s", request.url.path)
+        return JSONResponse({"detail": f"{type(exc).__name__}: {exc}"}, status_code=500)
+
+    return app
+
+
+def _seed_first_run(app: FastAPI) -> None:
+    """First boot: a default workspace (repo root) and a default agent, so
+    the UI opens usable instead of empty. Idempotent."""
+    store = app.state.store
+    if store.list_workspaces():
+        return
+    workspace = store.create_workspace("默认工作空间", str(config.REPO_ROOT))
+    store.create_agent(
+        workspace["workspace_id"],
+        name="assistant",
+        description="通用助手 Agent（基于 ToolCallingAgent）",
+        instructions="你是 PyAgent 工作台中的通用助手，回答要简洁、准确，需要时调用可用工具。",
+        enable_file_tools=False,
+        enable_shell=False,
+        enable_memory=False,
+    )
+    logger.info("seeded default workspace + assistant agent")
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    server = config.ServerConfig.from_env()
+    import uvicorn
+
+    uvicorn.run(create_app(), host=server.host, port=server.port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()
