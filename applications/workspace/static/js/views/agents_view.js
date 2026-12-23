@@ -87,9 +87,18 @@ function agentCard(agent, onSelect) {
 /* create / edit modal                                                */
 /* ------------------------------------------------------------------ */
 
-function openEditor(agent) {
+async function openEditor(agent) {
   const isEdit = !!agent;
   const val = (key, fallback = "") => (agent ? agent[key] : fallback);
+
+  // tool catalog + candidate workers (real data, plugin service powered)
+  let catalog = [];
+  try {
+    catalog = await api.get(`/api/workspaces/${store.state.workspaceId}/tools`);
+  } catch { /* catalog is optional for editing */ }
+  const workers = store.state.agents.filter((a) => !agent || a.agent_id !== agent.agent_id);
+  const bound = new Set(val("tool_names", []));
+  const workerSet = new Set(val("worker_ids", []));
 
   const name = h("input", { class: "input", value: val("name"), placeholder: "标识名，如 coder" });
   const description = h("input", { class: "input", value: val("description"), placeholder: "一句话描述这个 Agent 的职责" });
@@ -102,6 +111,27 @@ function openEditor(agent) {
   const shell = h("input", { type: "checkbox", ...(val("enable_shell") ? { checked: true } : {}) });
   const memory = h("input", { type: "checkbox", ...(val("enable_memory") ? { checked: true } : {}) });
 
+  // plugin tool binding: checkbox per catalog tool (builtin checkbox unions in automatically)
+  const toolChecks = catalog
+    .filter((t) => !["shell"].includes(t.name)) // shell handled by the capability checkbox
+    .map((t) => {
+      const box = h("input", { type: "checkbox", ...(bound.has(t.name) ? { checked: true } : {}) });
+      box.dataset.toolName = t.name;
+      return h("label", { class: "checkbox-row" },
+        box,
+        h("span", {}, t.name, " "),
+        h("span", { class: "badge", style: { fontSize: "10px" } }, t.plugin || "-"),
+        h("span", { class: "muted small grow", style: { marginLeft: "8px" } }, truncate(t.description, 60)));
+    });
+
+  const workerChecks = workers.map((w) => {
+    const box = h("input", { type: "checkbox", ...(workerSet.has(w.agent_id) ? { checked: true } : {}) });
+    box.dataset.workerId = w.agent_id;
+    return h("label", { class: "checkbox-row" }, box,
+      h("span", {}, w.name, " "),
+      h("span", { class: "muted small" }, truncate(w.description || "", 50)));
+  });
+
   const body = h("div", {},
     h("div", { class: "field" }, h("label", {}, "名称 *"), name),
     h("div", { class: "field" }, h("label", {}, "描述"), description),
@@ -113,10 +143,19 @@ function openEditor(agent) {
       h("div", { class: "field grow" }, h("label", {}, "模型"), modelId),
       h("div", { class: "field", style: { width: "110px" } }, h("label", {}, "max_steps"), maxSteps)),
     h("div", { class: "field" },
-      h("label", {}, "能力"),
+      h("label", {}, "能力（映射到内置插件工具）"),
       h("label", { class: "checkbox-row" }, fileTools, "文件工具（workspace 沙箱内 read/write/edit/glob/grep）"),
-      h("label", { class: "checkbox-row" }, shell, "Shell 工具（危险命令需审批，默认拒绝清单保护）"),
+      h("label", { class: "checkbox-row" }, shell, "Shell 工具（危险命令 fail-closed：默认拒绝并反馈给模型）"),
       h("label", { class: "checkbox-row" }, memory, "长期记忆（MemoryStore 注入 + 自动提取）")),
+    h("div", { class: "field" },
+      h("label", {}, "插件工具绑定"),
+      toolChecks.length ? h("div", {}, ...toolChecks)
+        : h("div", { class: "muted small" }, "工具目录为空（到 Plugins 页安装/启用插件）。"),
+      h("div", { class: "hint" }, "按名称绑定插件提供的工具；插件停用时该工具自动不可用。")),
+    workers.length ? h("div", { class: "field" },
+      h("label", {}, "协作者（多 Agent：本 Agent 可将子任务委派给他们）"),
+      h("div", {}, ...workerChecks),
+      h("div", { class: "hint" }, "委派经框架 managed_agents 路径，聊天中以「委派」卡片展示。")) : null,
   );
 
   const m = modal({
@@ -126,6 +165,10 @@ function openEditor(agent) {
       h("button", { class: "btn", onclick: () => m.close() }, "取消"),
       h("button", {
         class: "btn primary", onclick: async () => {
+          const toolNames = [...body.querySelectorAll("input[data-tool-name]")]
+            .filter((b) => b.checked).map((b) => b.dataset.toolName);
+          const workerIds = [...body.querySelectorAll("input[data-worker-id]")]
+            .filter((b) => b.checked).map((b) => b.dataset.workerId);
           const payload = {
             name: name.value.trim(),
             description: description.value,
@@ -135,6 +178,8 @@ function openEditor(agent) {
             enable_file_tools: fileTools.checked,
             enable_shell: shell.checked,
             enable_memory: memory.checked,
+            tool_names: toolNames,
+            worker_ids: workerIds,
           };
           if (!payload.name) { toast("名称必填", "error"); return; }
           try {
@@ -144,7 +189,7 @@ function openEditor(agent) {
             const grid = document.getElementById("agents-grid");
             if (grid) await refresh(grid);
             m.close();
-            toast(isEdit ? "已保存" : "已创建", "success");
+            toast(isEdit ? "已保存（运行中的会话下一轮生效）" : "已创建", "success");
           } catch (err) { toast(String(err.message || err), "error"); }
         },
       }, isEdit ? "保存" : "创建"),

@@ -143,11 +143,13 @@ def update_agent(agent_id: str, body: AgentIn, request: Request):
     row = request.app.state.store.update_agent(agent_id, **body.model_dump())
     if row is None:
         raise HTTPException(404, "agent not found")
+    request.app.state.agent_factory.invalidate(agent_id)  # rebuild on next turn
     return row
 
 
 @router.delete("/agents/{agent_id}", status_code=204)
 def delete_agent(agent_id: str, request: Request):
+    request.app.state.agent_factory.invalidate(agent_id)
     if not request.app.state.store.delete_agent(agent_id):
         raise HTTPException(404, "agent not found")
 

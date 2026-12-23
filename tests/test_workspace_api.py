@@ -90,3 +90,28 @@ def test_settings_endpoint_hides_key(client):
     body = client.get("/api/settings").json()
     assert "api_key_set" in body["model"]
     assert "PYAGENT_API_KEY" not in __import__("json").dumps(body)
+
+
+def test_plugins_tools_and_logs_endpoints(client):
+    workspaces = client.get("/api/workspaces").json()
+    workspace_id = workspaces[0]["workspace_id"]
+
+    # builtin plugins seeded on first listing
+    plugins = client.get(f"/api/workspaces/{workspace_id}/plugins").json()
+    assert {p["name"] for p in plugins} >= {"workspace_files", "shell", "memory"}
+    assert all(p["tool_count"] > 0 for p in plugins)
+
+    # tool catalog from the master registry
+    tools = client.get(f"/api/workspaces/{workspace_id}/tools").json()
+    names = {t["name"] for t in tools}
+    assert {"read_file", "shell", "memory_add"} <= names
+    read_file = next(t for t in tools if t["name"] == "read_file")
+    assert read_file["inputs"]["path"]["type"] == "string"
+
+    # mcp plugin creation requires kind=mcp; builtin creation rejected
+    resp = client.post(f"/api/workspaces/{workspace_id}/plugins",
+                       json={"kind": "builtin", "name": "x"})
+    assert resp.status_code == 422
+
+    # tool logs endpoint works (empty until a real tool call)
+    assert client.get(f"/api/workspaces/{workspace_id}/tool-logs").json() == []

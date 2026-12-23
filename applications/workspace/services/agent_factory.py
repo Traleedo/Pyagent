@@ -23,20 +23,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from pyagent.context import MaskingCondenser
-from pyagent.memory import MemoryStore, make_memory_tools
 from pyagent.state import CheckpointStore
 from pyagent.tool import (
-    EditFileTool,
-    GlobTool,
-    GrepTool,
-    ListDirTool,
     PermissionDecision,
     PermissionManager,
-    ReadFileTool,
-    ShellTool,
     ToolRegistry,
     WorkspaceSandbox,
-    WriteFileTool,
     scan_dangerous_shell_command,
 )
 
@@ -45,6 +37,10 @@ from .model_factory import ModelFactory
 from .workspace_agent import WorkspaceAgent
 
 WORKER_DEPTH_LIMIT = 1
+
+#: Capability-checkbox → builtin plugin tool names.
+_FILE_TOOL_NAMES = {"read_file", "write_file", "edit_file", "list_dir", "glob", "grep"}
+_MEMORY_TOOL_NAMES = {"memory_add", "memory_search", "memory_forget"}
 
 
 @dataclass
@@ -68,14 +64,15 @@ class AgentFactory:
         self,
         model_factory: ModelFactory,
         load_agent_rows: Callable[[list[str]], list[dict]],
+        plugin_service=None,
     ):
         self.model_factory = model_factory
         self._load_agent_rows = load_agent_rows
+        self.plugin_service = plugin_service
         self._lock = threading.Lock()
         self._agents: dict[str, WorkspaceAgent] = {}
         self._keys: dict[str, BuildKey] = {}
         self._checkpoint_stores: dict[str, CheckpointStore] = {}  # per workspace root
-        self._memory_stores: dict[str, MemoryStore] = {}          # per workspace root
 
     # ------------------------------------------------------------------
 
@@ -114,34 +111,37 @@ class AgentFactory:
         root = Path(workspace_row["root_path"])
         model = self.model_factory.get(agent_row.get("model_id"))
 
-        registry = ToolRegistry()
+        # Effective tool set = the workspace MASTER REGISTRY (plugin service)
+        # filtered by the agent's bindings. Capability checkboxes map onto the
+        # builtin plugins' tool names, so plugins stay the single tool source.
+        master = (self.plugin_service.master_registry(workspace_row["workspace_id"], str(root))
+                  if self.plugin_service is not None else ToolRegistry())
+        wanted = set(agent_row.get("tool_names") or [])
         if agent_row.get("enable_file_tools"):
-            sandbox = WorkspaceSandbox(root)
-            registry.register_tools([
-                ReadFileTool(sandbox), WriteFileTool(sandbox), ListDirTool(sandbox),
-                GlobTool(sandbox), GrepTool(sandbox), EditFileTool(sandbox),
-            ])
+            wanted |= _FILE_TOOL_NAMES
+        if agent_row.get("enable_memory"):
+            wanted |= _MEMORY_TOOL_NAMES
+
+        registry = ToolRegistry()
+        for name in sorted(wanted):
+            tool = master.get(name)
+            if tool is not None:
+                registry.register(tool)
 
         permission_manager = PermissionManager()
         # Shell is ALWAYS registered (deny is structured feedback the model can
         # correct; an unknown tool teaches it nothing) — same policy as M5.
-        registry.register(ShellTool(WorkspaceSandbox(root), timeout=60.0))
+        shell_tool = master.get("shell")
+        if shell_tool is None:
+            from pyagent.tool import ShellTool, WorkspaceSandbox
+
+            shell_tool = ShellTool(WorkspaceSandbox(root), timeout=60.0)
+        registry.register(shell_tool)
         if not agent_row.get("enable_shell", True):
             permission_manager.deny("shell")
         else:
             permission_manager.add_rule(_shell_dangerous_matcher, PermissionDecision.NEEDS_APPROVAL)
-            permission_manager.approval_handler = _auto_deny_approver  # fail closed; UI gate in Phase 4+
-
-        if agent_row.get("enable_memory"):
-            for tool in make_memory_tools(self._memory_store_for(root)):
-                registry.register(tool)
-
-        # Plugin tools by name (Phase 4 supplies the master registry; until
-        # then configured names resolve to nothing and are skipped).
-        master: dict[str, object] = {}
-        registry.register_tools(
-            [master[n] for n in (agent_row.get("tool_names") or []) if n in master]
-        )
+            permission_manager.approval_handler = _auto_deny_approver  # fail closed; UI gate lands later
 
         managed_workers: list[WorkspaceAgent] = []
         worker_ids = agent_row.get("worker_ids") or []
@@ -181,24 +181,11 @@ class AgentFactory:
                 self._checkpoint_stores[key] = store
             return store
 
-    def _memory_store_for(self, root: Path) -> MemoryStore:
-        key = str(root)
-        with self._lock:
-            store = self._memory_stores.get(key)
-            if store is None:
-                store = MemoryStore(MemoryStore.default_path(root))
-                store.set_up()
-                self._memory_stores[key] = store
-            return store
-
     def close(self) -> None:
         with self._lock:
             for store in self._checkpoint_stores.values():
                 store.close()
-            for store in self._memory_stores.values():
-                store.close()
             self._checkpoint_stores.clear()
-            self._memory_stores.clear()
 
 
 # ---------------------------------------------------------------------------

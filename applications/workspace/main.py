@@ -18,11 +18,12 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import config
-from .api import routes_chat, routes_core, routes_workflows
+from .api import routes_chat, routes_core, routes_plugins, routes_workflows
 from .events import EventBroker
 from .services.agent_factory import AgentFactory
 from .services.chat_service import ChatService
 from .services.model_factory import ModelFactory
+from .services.plugin_service import PluginService
 from .store import WorkspaceStore
 
 logger = logging.getLogger("workspace")
@@ -35,6 +36,8 @@ def create_app() -> FastAPI:
             "workspace ready at http://%s:%s", app.state.server_config.host, app.state.server_config.port
         )
         yield
+        with suppress(Exception):
+            app.state.plugin_service.shutdown()
         with suppress(Exception):
             app.state.agent_factory.close()
         with suppress(Exception):
@@ -50,18 +53,25 @@ def create_app() -> FastAPI:
     app.state.server_config = config.ServerConfig.from_env()
     app.state.model_factory = ModelFactory()
     store = app.state.store
+    app.state.plugin_service = PluginService(store)
     app.state.agent_factory = AgentFactory(
         app.state.model_factory,
         load_agent_rows=lambda ids: [a for a in (store.get_agent(i) for i in ids) if a],
+        plugin_service=app.state.plugin_service,
     )
-    app.state.chat_service = ChatService(store, app.state.broker, app.state.agent_factory)
-    # Later phases (plugin/workflow services) attach here the same way.
+    app.state.chat_service = ChatService(store, app.state.broker, app.state.agent_factory,
+                                         plugin_service=app.state.plugin_service)
+    # Plugin registry changes → hot-register new tools into running agents.
+    app.state.plugin_service.on_change(app.state.chat_service.hot_refresh_tools)
 
     _seed_first_run(app)
+    for workspace in store.list_workspaces():
+        app.state.plugin_service.ensure_seeded(workspace["workspace_id"])
 
     app.include_router(routes_core.router)
     app.include_router(routes_workflows.router)
     app.include_router(routes_chat.router)
+    app.include_router(routes_plugins.router)
 
     @app.get("/", include_in_schema=False)
     def index():

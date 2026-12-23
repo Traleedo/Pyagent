@@ -67,6 +67,29 @@ _TITLE_MAX = 40
 _PERSIST_INTERVAL = 0.5
 _RESULT_PREVIEW = 2000
 
+#: Capability-checkbox → builtin plugin tool names (kept in sync with
+#: agent_factory's map; shared semantics, duplicated to avoid an import cycle).
+_FILE_TOOL_NAMES = {"read_file", "write_file", "edit_file", "list_dir", "glob", "grep"}
+_MEMORY_TOOL_NAMES = {"memory_add", "memory_search", "memory_forget"}
+
+
+def _effective_tool_names(agent_row: dict) -> set[str]:
+    wanted = set(agent_row.get("tool_names") or [])
+    if agent_row.get("enable_file_tools"):
+        wanted |= _FILE_TOOL_NAMES
+    if agent_row.get("enable_memory"):
+        wanted |= _MEMORY_TOOL_NAMES
+    return wanted
+
+
+def _classify_tool_status(error_text: str) -> str:
+    text = (error_text or "").lower()
+    if "permission denied" in text:
+        return "denied"
+    if "timed out" in text or "timeout" in text:
+        return "timeout"
+    return "failed"
+
 
 class RunConflictError(RuntimeError):
     """Another run is already active on the session."""
@@ -86,12 +109,49 @@ class RunHandle:
 
 
 class ChatService:
-    def __init__(self, store: WorkspaceStore, broker: EventBroker, agent_factory: AgentFactory):
+    def __init__(self, store: WorkspaceStore, broker: EventBroker, agent_factory: AgentFactory,
+                 plugin_service=None):
         self.store = store
         self.broker = broker
         self.agent_factory = agent_factory
+        self.plugin_service = plugin_service
         self._lock = threading.Lock()
         self._runs: dict[str, RunHandle] = {}
+
+    # ------------------------------------------------------------------
+    # hot tool registration: plugin registry changed → patch live agents
+    # ------------------------------------------------------------------
+
+    def hot_refresh_tools(self, workspace_id: str) -> None:
+        """Register newly available bound tools into agents that are currently
+        running (their ToolRegistry is a live view; the framework allows
+        post-construction registration)."""
+        if self.plugin_service is None:
+            return
+        workspace = self.store.get_workspace(workspace_id)
+        if workspace is None:
+            return
+        with self._lock:
+            handles = list(self._runs.values())
+        for handle in handles:
+            session = self.store.get_session(handle.session_id)
+            if session is None or session["workspace_id"] != workspace_id:
+                continue
+            agent_row = self.store.get_agent(session["agent_id"]) if session.get("agent_id") else None
+            if agent_row is None:
+                continue
+            wanted = _effective_tool_names(agent_row)
+            agent = handle.agent
+            master = self.plugin_service.master_registry(workspace_id, workspace["root_path"])
+            for name in sorted(wanted):
+                if name not in agent.tool_registry:
+                    tool = master.get(name)
+                    if tool is not None:
+                        try:
+                            agent.tool_registry.register(tool)
+                            agent.tools = agent.tool_registry.tools
+                        except Exception:
+                            pass
 
     # ------------------------------------------------------------------
     # public API
@@ -151,6 +211,7 @@ class ChatService:
         workspace = self.store.get_workspace(session["workspace_id"])
         agent_row = self.store.get_agent(session["agent_id"])
         agent_was_cached = self.agent_factory.has_cached(session["agent_id"])
+        workspace_id = session["workspace_id"]
         try:
             agent = self.agent_factory.get_agent(agent_row, workspace)
         except RuntimeError as e:  # missing API key etc.
@@ -180,8 +241,8 @@ class ChatService:
         handle = RunHandle(run_id=run_id, session_id=session_id, agent=agent,
                            thread=threading.Thread(
                                target=self._consume,
-                               args=(session_id, agent, run_id, text, user_seq_value,
-                                     need_replay),
+                               args=(session_id, workspace_id, agent, run_id, text,
+                                     user_seq_value, need_replay),
                                name=f"chat-{session_id[:8]}",
                                daemon=True))
         with self._lock:
@@ -197,9 +258,9 @@ class ChatService:
     # the consumer loop (runtime generator → events + durable rows)
     # ------------------------------------------------------------------
 
-    def _consume(self, session_id: str, agent, run_id: str, task: str,
+    def _consume(self, session_id: str, workspace_id: str, agent, run_id: str, task: str,
                  user_seq: int, replay_history: bool) -> None:
-        state = _RunState(self.store, self.broker, session_id, run_id)
+        state = _RunState(self.store, self.broker, session_id, run_id, workspace_id)
 
         def finish(final_event: Event) -> None:
             self._publish(session_id, final_event)
@@ -230,12 +291,15 @@ class ChatService:
             for call_id, pending in state.pending_calls.items():
                 status = "cancelled" if interrupted else "failed"
                 error_label = "已由用户取消" if interrupted else error_text
+                duration = round((time.time() - pending["start"]) * 1000, 1)
                 self.store.append_message(
                     session_id, "tool", content=error_label[:_RESULT_PREVIEW],
                     tool_calls=[{"name": pending["name"], "arguments": pending.get("arguments")}],
                     tool_call_id=call_id, status=status, error_text=error_label,
-                    timing={"duration_ms": round((time.time() - pending["start"]) * 1000, 1)},
+                    timing={"duration_ms": duration},
                 )
+                self._log_tool_call(state, pending["name"], "failed",
+                                    pending.get("arguments"), duration, error_label)
                 self._publish(session_id, Event(event=TOOL_FAILED, session_id=session_id, data={
                     "call_id": call_id, "tool_name": pending["name"],
                     "arguments": pending.get("arguments"),
@@ -294,6 +358,7 @@ class ChatService:
                 status="done",
                 timing={"duration_ms": duration_ms},
             )
+            self._log_tool_call(state, name, "success", arguments, duration_ms)
             self._publish(session_id, Event(
                 event=AGENT_HANDOFF_COMPLETED if is_handoff else TOOL_COMPLETED,
                 session_id=session_id,
@@ -317,12 +382,16 @@ class ChatService:
                 # row) with that error.
                 for call_id, pending in state.pending_calls.items():
                     error_text = f"{type(error).__name__}: {error}"
+                    duration = round((time.time() - pending["start"]) * 1000, 1)
                     self.store.append_message(
                         session_id, "tool", content=error_text[:_RESULT_PREVIEW],
                         tool_calls=[{"name": pending["name"], "arguments": pending.get("arguments")}],
                         tool_call_id=call_id, status="failed", error_text=error_text,
-                        timing={"duration_ms": round((time.time() - pending["start"]) * 1000, 1)},
+                        timing={"duration_ms": duration},
                     )
+                    self._log_tool_call(state, pending["name"],
+                                        _classify_tool_status(error_text),
+                                        pending.get("arguments"), duration, error_text)
                     self._publish(session_id, Event(event=TOOL_FAILED, session_id=session_id, data={
                         "call_id": call_id, "tool_name": pending["name"],
                         "arguments": pending.get("arguments"),
@@ -391,6 +460,21 @@ class ChatService:
                 ))
 
     # ------------------------------------------------------------------
+    # cross-cutting helpers
+    # ------------------------------------------------------------------
+
+    def _log_tool_call(self, state: "_RunState", tool_name: str, status: str,
+                       arguments, duration_ms, error_text: str | None = None) -> None:
+        """Workspace-wide tool execution log (plugins page / audit)."""
+        if state.workspace_id is None:
+            return
+        try:
+            self.store.add_tool_log(
+                state.workspace_id, tool_name, status, arguments=arguments or {},
+                session_id=state.session_id, duration_ms=duration_ms, error_text=error_text,
+            )
+        except Exception:
+            pass  # logging must never break a run
 
     def _publish(self, session_id: str, event: Event) -> Event:
         return self.broker.publish(session_channel(session_id), event)
@@ -401,11 +485,12 @@ class _RunState:
     buffer, pending tool calls."""
 
     def __init__(self, store: WorkspaceStore, broker: EventBroker,
-                 session_id: str, run_id: str) -> None:
+                 session_id: str, run_id: str, workspace_id: str | None = None) -> None:
         self.store = store
         self.broker = broker
         self.session_id = session_id
         self.run_id = run_id
+        self.workspace_id = workspace_id
         self.row_seq: int | None = None
         self.last_text = ""
         self.last_closed_seq: int | None = None
