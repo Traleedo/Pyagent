@@ -122,8 +122,8 @@ def env(tmp_path, monkeypatch):
         factory = AgentFactory(model_factory_placeholder := ModelFactory(), load_agent_rows=lambda ids: [])
         original = factory._build
 
-        def patched(agent_row, workspace_row, depth=0):
-            agent = original(agent_row, workspace_row, depth)
+        def patched(agent_row, workspace_row, depth=0, session_id=None):
+            agent = original(agent_row, workspace_row, depth, session_id=session_id)
             agent.model = model
             # swap in the scripted tools directly on the live registry
             from pyagent.tool import ToolRegistry
@@ -255,7 +255,7 @@ def test_regenerate_replays_history(env):
     # Regenerating the FIRST turn: no prior rows to replay; the fresh agent's
     # memory holds only the current run's steps (runtime appends TaskStep +
     # ActionStep; FinalAnswerStep is transient in stream mode).
-    handle_agent = service2.agent_factory._agents[env["agent_row"]["agent_id"]]
+    handle_agent = next(iter(service2.agent_factory._agents.values()))
     roles = [type(step).__name__ for step in handle_agent.memory.steps]
     assert roles == ["TaskStep", "ActionStep"]
 
@@ -273,7 +273,7 @@ def test_turn2_after_restart_replays_history(env):
     second = collect_events(env["broker"], session_id, since=first[-1].seq if first else 0)
     assert any(e.event == RUN_COMPLETED for e in second)
 
-    handle_agent = service2.agent_factory._agents[env["agent_row"]["agent_id"]]
+    handle_agent = next(iter(service2.agent_factory._agents.values()))
     roles = [type(step).__name__ for step in handle_agent.memory.steps]
     # turn1 replayed as TaskStep + ActionStep(assistant answer), then turn2's steps
     assert roles[:2] == ["TaskStep", "ActionStep"]
@@ -287,3 +287,82 @@ def test_empty_message_rejected(env):
     service, _ = env["make_chat_service"]([])
     with pytest.raises(ChatError):
         service.chat(env["session"]["session_id"], "   ")
+
+
+# ---------------------------------------------------------------------------
+# M9 integration: stable checkpoint identity, metrics, tracing, resume
+# ---------------------------------------------------------------------------
+
+def test_runs_carry_stable_session_id_and_are_listable(env):
+    service, _ = env["make_chat_service"]([{"deltas": ["回答。"]}])
+    session_id = env["session"]["session_id"]
+    service.chat(session_id, "问题")
+    collect_events(env["broker"], session_id)
+
+    runs = service.list_runs(session_id)
+    assert runs, "checkpoint runs must exist for the chat session"
+    assert all(r["session_id"] == session_id for r in runs)  # stable identity
+    assert runs[0]["status"] in ("success", "max_steps_error")
+
+
+def test_metrics_registry_counts_steps_and_tokens(env):
+    from pyagent.observability.metrics import MetricsRegistry
+
+    registry = MetricsRegistry()
+    service, _ = env["make_chat_service"]([{"deltas": ["回答。"]}])
+    # wire the registry through the factory the same way main.py does
+    service.agent_factory.metrics_registry = registry
+    session_id = env["session"]["session_id"]
+    service.chat(session_id, "问题")
+    collect_events(env["broker"], session_id)
+
+    counters = registry.snapshot()["counters"]
+    assert counters.get("model_steps_total", 0) >= 1
+
+
+def test_trace_jsonl_written_per_run(env):
+    service, _ = env["make_chat_service"]([{"deltas": ["回答。"]}])
+    session_id = env["session"]["session_id"]
+    result = service.chat(session_id, "问题")
+    collect_events(env["broker"], session_id)
+
+    spans = service.read_trace(session_id, result["run_id"][:16])
+    kinds = [s["kind"] for s in spans]
+    assert "run" in kinds and ("step" in kinds or "answer" in kinds)
+
+
+def test_resume_paused_run_after_interrupt(env):
+    service, _ = env["make_chat_service"]([{"deltas": ["第一部分。"]}])
+    session_id = env["session"]["session_id"]
+    service.chat(session_id, "长任务")
+    first = collect_events(env["broker"], session_id)
+
+    # craft a paused checkpoint run the way an interrupt would (framework save)
+    from pyagent.context import View
+    from pyagent.core.monitor import Timing
+    from pyagent.memory.memory import TaskStep
+    from pyagent.state import RunState, RunStatus
+
+    workspace = env["store"].get_workspace(env["ws"]["workspace_id"])
+    cp = service.agent_factory.checkpoint_store(workspace["root_path"])
+    paused_id = "paused-run-1"
+    steps = [TaskStep(task="被打断的任务")]
+    cp.save_run(RunState(
+        run_id=paused_id, session_id=session_id, task="被打断的任务",
+        status=RunStatus.PAUSED, steps_number=1,
+        steps=steps,
+        context_view=View(steps=list(steps)), viewed_step_count=1,
+        token_usage=None, timing=Timing(start_time=0.0), error="interrupted",
+    ))
+    assert any(r["run_id"] == paused_id for r in service.list_runs(session_id))
+
+    service2, _ = env["make_chat_service"]([{"deltas": ["恢复后的回答。"]}])
+    result = service2.resume(session_id)
+    events = collect_events(env["broker"], session_id,
+                            since=first[-1].seq if first else 0)
+
+    assert any(e.event == "run_completed" and
+               e.data.get("resumed_from") == paused_id for e in events)
+    assert result["resumed_checkpoint_run"] == paused_id
+    rows = env["store"].list_messages(session_id)
+    assert any(r["role"] == "assistant" and "恢复后的回答" in (r["content"] or "") for r in rows)

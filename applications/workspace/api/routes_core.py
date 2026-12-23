@@ -47,6 +47,13 @@ def get_settings(request: Request):
     }
 
 
+@router.get("/metrics")
+def get_metrics(request: Request):
+    """Workspace-wide runtime metrics (M9 MetricsRegistry, live counters)."""
+    registry = request.app.state.metrics_registry
+    return {"text": registry.render_text(), "snapshot": registry.snapshot()}
+
+
 # ---------------------------------------------------------------------------
 # workspaces
 # ---------------------------------------------------------------------------

@@ -26,6 +26,7 @@ from .services.model_factory import ModelFactory
 from .services.plugin_service import PluginService
 from .services.workflow_service import WorkflowService
 from .store import WorkspaceStore
+from pyagent.observability.metrics import MetricsRegistry
 
 logger = logging.getLogger("workspace")
 
@@ -54,11 +55,13 @@ def create_app() -> FastAPI:
     app.state.server_config = config.ServerConfig.from_env()
     app.state.model_factory = ModelFactory()
     store = app.state.store
+    app.state.metrics_registry = MetricsRegistry()
     app.state.plugin_service = PluginService(store)
     app.state.agent_factory = AgentFactory(
         app.state.model_factory,
         load_agent_rows=lambda ids: [a for a in (store.get_agent(i) for i in ids) if a],
         plugin_service=app.state.plugin_service,
+        metrics_registry=app.state.metrics_registry,
     )
     app.state.chat_service = ChatService(store, app.state.broker, app.state.agent_factory,
                                          plugin_service=app.state.plugin_service)

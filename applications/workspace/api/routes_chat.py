@@ -93,3 +93,32 @@ def regenerate(session_id: str, request: Request):
 @router.get("/sessions/{session_id}/run")
 def active_run(session_id: str, request: Request):
     return {"active": _service(request).active_run(session_id)}
+
+
+@router.get("/sessions/{session_id}/runs")
+def list_session_runs(session_id: str, request: Request):
+    """Framework checkpoint runs for this session (M9): status, steps, resumable."""
+    try:
+        return _service(request).list_runs(session_id)
+    except ChatError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.post("/sessions/{session_id}/resume")
+def resume_session(session_id: str, request: Request):
+    """Resume the latest paused/interrupted checkpoint run (stream via /stream)."""
+    try:
+        return _service(request).resume(session_id)
+    except RunConflictError as e:
+        raise HTTPException(409, str(e)) from e
+    except ChatError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.get("/sessions/{session_id}/trace/{trace_id}")
+def read_trace(session_id: str, trace_id: str, request: Request):
+    """One run's M9 trace spans (JSONL → JSON array, oldest first)."""
+    try:
+        return _service(request).read_trace(session_id, trace_id)
+    except ChatError as e:
+        raise HTTPException(404, str(e)) from e

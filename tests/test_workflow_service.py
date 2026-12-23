@@ -76,7 +76,7 @@ def env(tmp_path, monkeypatch):
                                  plugin_service=plugin_service)
     original = agent_factory._build
 
-    def patched(agent_row, workspace_row, depth=0):
+    def patched(agent_row, workspace_row, depth=0, session_id=None):
         agent = original(agent_row, workspace_row, depth)
         agent.model = FakeModel()
         registry = ToolRegistry()

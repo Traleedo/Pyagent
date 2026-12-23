@@ -338,6 +338,7 @@ function handleEvent(event) {
     case "run_started":
       setRunActive(true);
       refreshSessionsQuiet();
+      if (data.resumed_from) appendStatusLine(`↻ 已从暂停点恢复运行（checkpoint: ${data.resumed_from.slice(0, 8)}…）`, "");
       break;
     case "message_started":
       openLiveBubble();
@@ -384,6 +385,7 @@ function handleEvent(event) {
       lastRunStats = { ...(lastRunStats || {}), duration_ms: data.duration_ms, steps: data.steps, tokens: data.token_usage };
       setRunActive(false);
       refreshSessionsQuiet();
+      refreshRunsPanel();
       break;
     case "run_failed":
       closeBubble();
@@ -484,6 +486,9 @@ export function renderContext(panelEl, ctx) {
   panelEl.append(h("div", { id: "ctx-run", class: "ctx-section" }));
   renderContextPanelLive();
 
+  panelEl.append(h("div", { id: "ctx-runs", class: "ctx-section" }));
+  refreshRunsPanel();
+
   const health = store.state.health;
   if (health) {
     panelEl.append(h("div", { class: "ctx-section" },
@@ -508,6 +513,9 @@ function renderContextPanelLive() {
       lastRunStats?.tokens
         ? kv("Token", `${fmtTokens(lastRunStats.tokens.input_tokens)} → ${fmtTokens(lastRunStats.tokens.output_tokens)}`)
         : null,
+      lastRunStats?.tokens?.cached_tokens
+        ? kv("缓存命中", fmtTokens(lastRunStats.tokens.cached_tokens))
+        : null,
       h("div", { class: "muted small mt-8" }, "工具调用与流式输出见聊天区")));
   } else if (lastRunStats && lastRunStats.steps) {
     host.append(h("div", { class: "ctx-card" },
@@ -516,10 +524,98 @@ function renderContextPanelLive() {
       kv("上次耗时", fmtDuration(lastRunStats.duration_ms)),
       lastRunStats.tokens
         ? kv("Token", `${fmtTokens(lastRunStats.tokens.input_tokens)} → ${fmtTokens(lastRunStats.tokens.output_tokens)}`)
+        : null,
+      lastRunStats?.tokens?.cached_tokens
+        ? kv("缓存命中", fmtTokens(lastRunStats.tokens.cached_tokens))
         : null));
   } else {
     host.append(h("div", { class: "ctx-card muted" }, "尚未运行"));
   }
+}
+
+/* ---------------- checkpoint runs (M9): list / resume / trace ---------------- */
+
+const RUN_STATUS_BADGE = {
+  success: ["success", "成功"], running: ["accent", "运行中"], paused: ["warning", "已暂停"],
+  error: ["danger", "失败"], max_steps_error: ["warning", "步数耗尽"],
+};
+
+async function refreshRunsPanel() {
+  const host = document.getElementById("ctx-runs");
+  if (!host || !currentSessionId) return;
+  let runs = [];
+  try {
+    runs = await api.get(`/api/sessions/${currentSessionId}/runs`);
+  } catch { return; }
+  clear(host);
+  host.append(h("div", { class: "ctx-title" }, `运行记录（${runs.length}）`));
+  if (!runs.length) {
+    host.append(h("div", { class: "ctx-card muted small" }, "暂无 checkpoint 运行。"));
+    return;
+  }
+  const card = h("div", { class: "ctx-card" });
+  for (const run of runs.slice(0, 6)) {
+    const [cls, label] = RUN_STATUS_BADGE[run.status] || ["", run.status];
+    card.append(h("div", { class: "row", style: { padding: "3px 0", fontSize: "12px" } },
+      h("span", { class: `badge ${cls}` }, label),
+      h("span", { class: "muted", style: { minWidth: "44px" } }, fmtTime(run.created_at)),
+      h("span", { class: "grow", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } },
+        truncate(run.task || "", 18)),
+      h("button", {
+        class: "btn ghost sm", title: "查看 M9 Trace（run/step/tool spans）",
+        onclick: () => showTraceModal(run),
+      }, "Trace"),
+      run.resumable && !runActive
+        ? h("button", {
+          class: "btn sm primary", title: "从暂停点恢复执行",
+          onclick: () => resumeRun(),
+        }, "恢复") : null));
+  }
+  host.append(card);
+  if (runs.some((r) => r.resumable) && !runActive) {
+    host.append(h("button", {
+      class: "btn sm primary mt-8", style: { width: "100%" },
+      onclick: () => resumeRun(),
+    }, "↻ 恢复最近的暂停运行"));
+  }
+}
+
+async function resumeRun() {
+  if (!currentSessionId || runActive) return;
+  try {
+    await api.post(`/api/sessions/${currentSessionId}/resume`);
+    setRunActive(true);
+    openStream();
+    toast("已开始恢复执行", "success");
+  } catch (e) { toast(String(e.message || e), "error"); }
+}
+
+async function showTraceModal(run) {
+  let spans = [];
+  try {
+    spans = await api.get(`/api/sessions/${currentSessionId}/trace/${run.run_id.slice(0, 16)}`);
+  } catch (e) { toast(String(e.message || e), "error"); return; }
+  const KIND_ICON = { run: "▶", step: "⚡", planning: "🧭", answer: "✅", tool: "🔧" };
+  const body = h("div", { style: { display: "flex", flexDirection: "column", gap: "6px" } });
+  for (const span of spans) {
+    body.append(h("div", { class: "ctx-card", style: { padding: "6px 10px" } },
+      h("div", { class: "row" },
+        h("span", {}, KIND_ICON[span.kind] || "•"),
+        h("span", { class: "small", style: { fontWeight: 600 } }, span.name),
+        h("span", { class: "grow" }),
+        span.duration !== null && span.duration !== undefined
+          ? h("span", { class: "muted small mono" }, fmtDuration(span.duration * 1000)) : null,
+        span.status && span.status !== "ok"
+          ? h("span", { class: "badge danger" }, span.status) : null),
+      Object.keys(span.attributes || {}).length
+        ? h("div", { class: "muted small mono mt-8", style: { wordBreak: "break-all" } },
+          truncate(JSON.stringify(span.attributes), 160)) : null));
+  }
+  const m = modal({
+    title: `Trace：${truncate(run.task || run.run_id, 30)}（${spans.length} spans）`,
+    body,
+    footer: [h("button", { class: "btn", onclick: () => m.close() }, "关闭")],
+  });
 }
 
 function noteToolInContext() { /* reserved: aggregated tool list lands with plugin logs */ }

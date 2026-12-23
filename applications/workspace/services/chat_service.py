@@ -31,10 +31,12 @@ conversation context (actions of past turns are intentionally not replayed).
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from pyagent.memory.memory import FinalAnswerStep, TaskStep  # noqa: F401 (FinalAnswerStep: yield type)
 from pyagent.model.schema import ChatMessageStreamDelta
@@ -106,6 +108,8 @@ class RunHandle:
     agent: object
     thread: threading.Thread
     started_at: float = field(default_factory=time.time)
+    collector: object = None  # M9 StepTraceCollector (run span lifecycle)
+    trace_id: str | None = None
 
 
 class ChatService:
@@ -188,6 +192,105 @@ class ChatService:
         return None
 
     # ------------------------------------------------------------------
+    # checkpoint runs: listing + resume (framework CheckpointStore, M9)
+    # ------------------------------------------------------------------
+
+    def _checkpoint_store(self, workspace: dict):
+        return self.agent_factory.checkpoint_store(workspace["root_path"])
+
+    def list_runs(self, session_id: str) -> list[dict]:
+        """Framework checkpoint run summaries for this chat session."""
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise ChatError("会话不存在")
+        workspace = self.store.get_workspace(session["workspace_id"])
+        if workspace is None:
+            return []
+        try:
+            runs = self._checkpoint_store(workspace).list_runs(session_id=session_id)
+        except Exception:
+            return []
+        for run in runs:
+            run["resumable"] = run["status"] in ("paused", "running")
+        return runs
+
+    def read_trace(self, session_id: str, trace_id: str) -> list[dict]:
+        """Read a run's JSONL trace (M9 spans), oldest first."""
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise ChatError("会话不存在")
+        workspace = self.store.get_workspace(session["workspace_id"])
+        if workspace is None:
+            return []
+        path = Path(workspace["root_path"]) / ".pyagent" / "traces" / f"{trace_id}.jsonl"
+        if not path.exists():
+            raise ChatError(f"trace 不存在: {trace_id}")
+        spans = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line:
+                try:
+                    spans.append(json.loads(line))
+                except ValueError:
+                    continue
+        return spans
+
+    def resume(self, session_id: str) -> dict:
+        """Resume the session's latest paused/interrupted checkpoint run.
+
+        The agent instance is keyed by the stable session id, so resume works
+        even after a server restart (the framework rehydrates memory + context
+        view from the checkpoint event stream and skips completed tool calls).
+        """
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise ChatError("会话不存在")
+        if not session.get("agent_id"):
+            raise ChatError("会话未绑定 Agent")
+        with self._lock:
+            handle = self._runs.get(session_id)
+            if handle is not None and handle.thread.is_alive():
+                raise RunConflictError("该会话正在运行中，请先停止")
+
+        workspace = self.store.get_workspace(session["workspace_id"])
+        agent_row = self.store.get_agent(session["agent_id"])
+        try:
+            agent = self.agent_factory.get_agent(agent_row, workspace, session_id=session_id)
+        except RuntimeError as e:
+            raise ChatError(str(e)) from e
+
+        runs = self._checkpoint_store(workspace).list_runs(session_id=session_id)
+        target = next((r for r in runs if r["status"] in ("paused", "running")), None)
+        if target is None:
+            raise ChatError("没有可恢复的暂停运行")
+
+        run_id = uuid.uuid4().hex
+        handle = RunHandle(run_id=run_id, session_id=session_id, agent=agent, thread=None)
+        self._attach_tracing(handle, workspace, task=target.get("task") or "resumed run")
+        handle.thread = threading.Thread(
+            target=self._consume,
+            args=(session_id, session["workspace_id"], agent, run_id,
+                  target.get("task") or "", 0, False),
+            kwargs={
+                "collector": handle.collector,
+                "build_generator": (
+                    lambda checkpoint_run_id=target["run_id"]:
+                    agent.resume(checkpoint_run_id, stream=True)
+                ),
+                "resumed_from": target["run_id"],
+            },
+            name=f"chat-resume-{session_id[:8]}",
+            daemon=True)
+        with self._lock:
+            self._runs[session_id] = handle
+
+        self._publish(session_id, Event(event=RUN_STARTED, session_id=session_id, data={
+            "run_id": run_id, "task": target.get("task") or "", "resumed_from": target["run_id"],
+        }))
+        handle.thread.start()
+        return {"run_id": run_id, "resumed_checkpoint_run": target["run_id"]}
+
+    # ------------------------------------------------------------------
 
     def _agent_id_for(self, session_id: str) -> str | None:
         session = self.store.get_session(session_id)
@@ -213,7 +316,9 @@ class ChatService:
         agent_was_cached = self.agent_factory.has_cached(session["agent_id"])
         workspace_id = session["workspace_id"]
         try:
-            agent = self.agent_factory.get_agent(agent_row, workspace)
+            # session_id keys a per-session instance AND is the framework
+            # checkpoint identity → runs stay resumable across restarts.
+            agent = self.agent_factory.get_agent(agent_row, workspace, session_id=session_id)
         except RuntimeError as e:  # missing API key etc.
             raise ChatError(str(e)) from e
         # A freshly built instance has empty memory: replay durable history so
@@ -239,12 +344,15 @@ class ChatService:
 
         run_id = uuid.uuid4().hex
         handle = RunHandle(run_id=run_id, session_id=session_id, agent=agent,
-                           thread=threading.Thread(
-                               target=self._consume,
-                               args=(session_id, workspace_id, agent, run_id, text,
-                                     user_seq_value, need_replay),
-                               name=f"chat-{session_id[:8]}",
-                               daemon=True))
+                           thread=None)  # created after tracing attach
+        self._attach_tracing(handle, workspace, task=text)
+        handle.thread = threading.Thread(
+            target=self._consume,
+            args=(session_id, workspace_id, agent, run_id, text,
+                  user_seq_value, need_replay),
+            kwargs={"collector": handle.collector},
+            name=f"chat-{session_id[:8]}",
+            daemon=True)
         with self._lock:
             self._runs[session_id] = handle
 
@@ -254,12 +362,32 @@ class ChatService:
         handle.thread.start()
         return {"run_id": run_id, "user_seq": user_seq_value}
 
+    def _attach_tracing(self, handle: RunHandle, workspace: dict | None, task: str) -> None:
+        """M9 tracing: one JSONL trace per run under <root>/.pyagent/traces/.
+        The collector's run span is closed in the consumer's finish path."""
+        if workspace is None:
+            return
+        try:
+            from pathlib import Path
+
+            from pyagent.observability.tracing import JsonlTraceSink, attach_tracing
+
+            traces_dir = Path(workspace["root_path"]) / ".pyagent" / "traces"
+            handle.trace_id = handle.run_id[:16]
+            handle.collector = attach_tracing(
+                handle.agent, JsonlTraceSink(traces_dir / f"{handle.trace_id}.jsonl"),
+                trace_id=handle.trace_id, task=task,
+            )
+        except Exception:
+            handle.collector = None  # tracing must never block a run
+
     # ------------------------------------------------------------------
     # the consumer loop (runtime generator → events + durable rows)
     # ------------------------------------------------------------------
 
     def _consume(self, session_id: str, workspace_id: str, agent, run_id: str, task: str,
-                 user_seq: int, replay_history: bool) -> None:
+                 user_seq: int, replay_history: bool, collector=None,
+                 build_generator=None, resumed_from: str | None = None) -> None:
         state = _RunState(self.store, self.broker, session_id, run_id, workspace_id)
 
         def finish(final_event: Event) -> None:
@@ -272,12 +400,26 @@ class ChatService:
             if replay_history:
                 self._replay_prior_turns(agent, session_id, before_seq=user_seq)
 
-            generator = agent.run(task=task, stream=True, reset=False)
-            for element in generator:
+            if build_generator is None:
+                build_generator = lambda: agent.run(task=task, stream=True, reset=False)  # noqa: E731
+            for element in build_generator():
                 self._handle_element(session_id, agent, state, element)
             state.close_row()
+            # Framework gap the consumer must fill: run(stream=True) returns
+            # before the terminal checkpoint (point ⑤) is written — finalize
+            # the row here so finished runs are SUCCESS, not crash-ambiguous
+            # RUNNING (which resume would treat as resumable).
+            if getattr(agent, "checkpoint_store", None) is not None and getattr(agent, "current_run_id", None):
+                from pyagent.state import RunStatus
+
+                last_error = getattr(agent.memory.steps[-1], "error", None) if agent.memory.steps else None
+                terminal = RunStatus.MAX_STEPS_ERROR if last_error is not None else RunStatus.SUCCESS
+                agent._checkpoint_terminal(terminal)
+            if collector is not None:
+                collector.finish(status="ok")
             finish(Event(event=RUN_COMPLETED, session_id=session_id, data={
                 "run_id": run_id,
+                "resumed_from": resumed_from,
                 "token_usage": state.last_token_usage,
                 "duration_ms": round((time.time() - state.run_start) * 1000, 1),
                 "steps": state.steps_done,
@@ -286,6 +428,8 @@ class ChatService:
         except Exception as e:  # noqa: BLE001 — the loop must always terminate cleanly
             error_text = f"{type(e).__name__}: {e}"
             interrupted = bool(getattr(agent, "interrupt_switch", False)) or "interrupted" in str(e).lower()
+            if collector is not None:
+                collector.finish(status="error")
             state.close_row(force_status="interrupted" if interrupted else "error",
                             error_text=None if interrupted else error_text)
             for call_id, pending in state.pending_calls.items():

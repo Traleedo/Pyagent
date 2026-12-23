@@ -59,7 +59,7 @@ def client(tmp_path, monkeypatch):
 
     original_build = app.state.agent_factory._build
 
-    def patched(agent_row, workspace_row, depth=0):
+    def patched(agent_row, workspace_row, depth=0, session_id=None):
         agent = original_build(agent_row, workspace_row, depth)
         agent.model = ScriptedModel([
             {"deltas": ["我来查一下。"], "tool": ("echo", {"text": "hi"})},

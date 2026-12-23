@@ -41,6 +41,25 @@ async function refresh(wrap) {
       kv("元数据目录", settings.home),
       kv("前端", "原生 ES Modules（零构建）"))));
 
+  // M9 runtime metrics (live counters from the workspace MetricsRegistry)
+  const metricsPre = h("pre", {
+    class: "mono small",
+    style: {
+      background: "var(--bg-0)", border: "1px solid var(--border-0)",
+      borderRadius: "8px", padding: "12px", maxHeight: "300px",
+      overflow: "auto", whiteSpace: "pre-wrap", margin: 0,
+    },
+  }, "加载中…");
+  wrap.append(section(
+    h("span", {},
+      "Runtime 指标 ",
+      h("button", {
+        class: "btn ghost sm", html: icons.refresh, title: "刷新",
+        onclick: () => loadMetrics(metricsPre),
+      })),
+    card(metricsPre)));
+  loadMetrics(metricsPre);
+
   const ws = store.currentWorkspace();
   if (ws) {
     const nameInput = h("input", { class: "input", value: ws.name });
@@ -59,6 +78,15 @@ async function refresh(wrap) {
               } catch (e) { toast(String(e.message || e), "error"); }
             },
           }, "保存")))));
+  }
+}
+
+async function loadMetrics(pre) {
+  try {
+    const data = await api.get("/api/metrics");
+    pre.textContent = data.text || "（暂无数据：与 Agent 完成一次对话后此处出现步数/Token/工具计数）";
+  } catch (e) {
+    pre.textContent = `加载失败：${e.message || e}`;
   }
 }
 
