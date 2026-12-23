@@ -1,6 +1,7 @@
 # PyAgent Agent Workspace — 架构设计（Cli 分支）
 
-> 状态：Phase 1 产出。目标：在不修改 `pyagent/` 框架代码的前提下，基于现有 Runtime 构建一个真实可用的 Agent 工作台（三栏布局、深色优先、真实流式事件驱动）。
+> 状态：**Phase 1–7 已交付**（Phase 2 `cc63c52`、Phase 3 `aef42a2`、Phase 4 `dec8aa3`、Phase 5+6 `761f792`）。本文档为 Phase 1 产出的设计基线，实现与设计的差异以代码为准；运行说明见 [applications/workspace/README.md](../../applications/workspace/README.md)。
+> 交付要点：真实 Runtime 驱动（聊天流式/工具/多 Agent、工作流 9 类节点执行器、MCP 插件热注册）、事件先持久化后推送 + seq 回放、定义快照冻结的实例化、断点恢复。`pyagent/` 零修改。
 
 ---
 
