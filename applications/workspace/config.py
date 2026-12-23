@@ -58,9 +58,77 @@ class ModelConfig:
         """UI-safe view: presence of the key, never the key itself."""
         return {
             "api_key_set": bool(self.api_key),
+            "api_key_masked": mask_key(self.api_key),
             "api_base": self.api_base,
             "model_id": self.model_id,
         }
+
+
+def mask_key(key: str | None) -> str | None:
+    """UI-safe preview of a stored key: first 3 + last 4 characters."""
+    if not key:
+        return None
+    if len(key) <= 8:
+        return "***"
+    return f"{key[:3]}***{key[-4:]}"
+
+
+class ModelSettings:
+    """Effective model configuration = saved override (workspace DB) > env.
+
+    Lives on app.state so the UI can reconfigure the provider at runtime —
+    the platform supports flexible invocation without restarting with new
+    environment variables. The key is stored locally in SQLite (single-user
+    local workbench, same trust level as a .env file) and NEVER returned to
+    the browser — only a masked preview."""
+
+    MODEL_KEY = "model"
+
+    def __init__(self, store=None):
+        self.store = store
+
+    def effective(self) -> ModelConfig:
+        base = ModelConfig.from_env()
+        if self.store is None:
+            return base
+        override = self.store.get_app_setting(self.MODEL_KEY) or {}
+        if not override:
+            return base
+        return ModelConfig(
+            api_key=override.get("api_key") or base.api_key,
+            api_base=override.get("api_base") or base.api_base,
+            model_id=override.get("model_id") or base.model_id,
+        )
+
+    def override(self) -> dict:
+        if self.store is None:
+            return {}
+        return self.store.get_app_setting(self.MODEL_KEY) or {}
+
+    def save_override(self, *, api_key: str | None = None, api_base: str | None = None,
+                      model_id: str | None = None, clear_key: bool = False,
+                      reset: bool = False) -> dict:
+        """Merge a partial override. ``None`` keeps the current value; ``""``
+        clears a field (falls back to env); ``clear_key`` drops the stored
+        key; ``reset`` removes the whole override."""
+        if reset:
+            self.store.set_app_setting(self.MODEL_KEY, None)
+            return {}
+        current = self.override()
+        if clear_key or api_key == "":
+            current.pop("api_key", None)
+        elif api_key:
+            current["api_key"] = api_key
+        if api_base == "":
+            current.pop("api_base", None)
+        elif api_base:
+            current["api_base"] = api_base
+        if model_id == "":
+            current.pop("model_id", None)
+        elif model_id:
+            current["model_id"] = model_id
+        self.store.set_app_setting(self.MODEL_KEY, current or None)
+        return current
 
 
 @dataclass

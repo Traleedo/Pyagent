@@ -26,14 +26,8 @@ async function refresh(wrap) {
   }
 
   const model = settings.model || {};
-  wrap.append(section("模型环境（环境变量驱动，与 coding-agent CLI 约定一致）",
-    card(
-      kv("PYAGENT_API_KEY", model.api_key_set ? "✅ 已配置" : "❌ 未设置（Chat 不可用）",
-        model.api_key_set ? "success-text" : "danger-text"),
-      kv("PYAGENT_API_BASE", model.api_base),
-      kv("PYAGENT_MODEL_ID", model.model_id),
-      h("div", { class: "muted small mt-8" },
-        "设置方式：启动前 set PYAGENT_API_KEY=sk-...（DeepSeek 默认；可用 API_BASE/MODEL_ID 覆盖）"))));
+  wrap.append(section("模型接入（运行时可配置，保存后立即生效，无需重启）",
+    modelCard(model)));
 
   wrap.append(section("服务",
     card(
@@ -79,6 +73,124 @@ async function refresh(wrap) {
             },
           }, "保存")))));
   }
+}
+
+/* ---------------- model provider card (runtime-editable) ---------------- */
+
+function modelCard(model) {
+  const apiBase = h("input", {
+    class: "input", value: model.api_base || "",
+    placeholder: `留空用环境默认（${model.env_api_base || "https://api.deepseek.com"}）`,
+  });
+  const modelId = h("input", {
+    class: "input", value: model.model_id || "",
+    placeholder: `留空用环境默认（${model.env_model_id || "deepseek-chat"}）`,
+  });
+  const apiKey = h("input", {
+    class: "input", type: "password", autocomplete: "new-password",
+    placeholder: model.api_key_masked
+      ? `已配置（${model.api_key_masked}）— 输入新值可更换，留空保持不变`
+      : "sk-...",
+  });
+
+  const sourceBadge = () => model.source === "saved"
+    ? h("span", { class: "badge success" }, "已保存配置（优先于环境变量）")
+    : h("span", { class: "badge" }, "环境变量");
+  const statusLine = h("div", { class: "row mt-8" },
+    sourceBadge(),
+    h("span", { class: "grow" }),
+    model.api_key_set
+      ? h("span", { class: "success-text small" }, `Key: ${model.api_key_masked}`)
+      : h("span", { class: "danger-text small" }, "Key 未设置（Chat 不可用）"));
+  const testResult = h("div", { class: "small mt-8", style: { display: "none" } });
+
+  const refreshHeader = async () => {
+    await store.refreshHealth();
+    const fresh = (await api.get("/api/settings")).model;
+    apiBase.placeholder = `留空用环境默认（${fresh.env_api_base}）`;
+    modelId.placeholder = `留空用环境默认（${fresh.env_model_id}）`;
+    apiKey.placeholder = fresh.api_key_masked
+      ? `已配置（${fresh.api_key_masked}）— 输入新值可更换，留空保持不变`
+      : "sk-...";
+    statusLine.replaceChildren(
+      fresh.source === "saved"
+        ? h("span", { class: "badge success" }, "已保存配置（优先于环境变量）")
+        : h("span", { class: "badge" }, "环境变量"),
+      h("span", { class: "grow" }),
+      fresh.api_key_set
+        ? h("span", { class: "success-text small" }, `Key: ${fresh.api_key_masked}`)
+        : h("span", { class: "danger-text small" }, "Key 未设置（Chat 不可用）"));
+  };
+
+  const collect = () => ({
+    api_base: apiBase.value.trim(),
+    model_id: modelId.value.trim(),
+    api_key: apiKey.value, // empty string = keep saved; never echoed back
+  });
+
+  return card(
+    h("div", { class: "field" }, h("label", {}, "API Base（OpenAI 兼容地址）"), apiBase),
+    h("div", { class: "field" }, h("label", {}, "Model ID"), modelId),
+    h("div", { class: "field" },
+      h("label", {}, "API Key"),
+      apiKey,
+      h("div", { class: "hint" }, "仅保存在本机元数据库，永不明文下发到浏览器；留空保持已存值。")),
+    h("div", { class: "row wrap" },
+      h("button", {
+        class: "btn primary sm",
+        onclick: async () => {
+          try {
+            const payload = collect();
+            if (!payload.api_key) delete payload.api_key; // empty → keep saved
+            await api.put("/api/settings/model", payload);
+            apiKey.value = "";
+            await refreshHeader();
+            toast("已保存，后续运行立即使用新配置", "success");
+          } catch (e) { toast(String(e.message || e), "error"); }
+        },
+      }, "保存"),
+      h("button", {
+        class: "btn sm",
+        onclick: async () => {
+          testResult.style.display = "";
+          testResult.className = "small mt-8 muted";
+          testResult.textContent = "测试中…";
+          try {
+            const payload = collect();
+            if (!payload.api_key) delete payload.api_key;
+            const result = await api.post("/api/settings/model/test", payload);
+            if (result.ok) {
+              testResult.className = "small mt-8 success-text";
+              testResult.textContent =
+                `✅ 连接成功（${result.model_id} @ ${result.api_base}）` +
+                (result.sample_models && result.sample_models.length
+                  ? ` · 可用模型示例：${result.sample_models.join(", ")}` : "");
+            } else {
+              testResult.className = "small mt-8 danger-text";
+              testResult.textContent = `❌ 连接失败：${result.error}`;
+            }
+          } catch (e) {
+            testResult.className = "small mt-8 danger-text";
+            testResult.textContent = `❌ 测试请求失败：${e.message || e}`;
+          }
+        },
+      }, "测试连接"),
+      model.has_override
+        ? h("button", {
+          class: "btn ghost sm",
+          title: "删除已保存配置，回退到环境变量",
+          onclick: async () => {
+            try {
+              await api.put("/api/settings/model", { reset: true });
+              apiBase.value = ""; modelId.value = ""; apiKey.value = "";
+              await refreshHeader();
+              toast("已恢复环境变量默认", "success");
+            } catch (e) { toast(String(e.message || e), "error"); }
+          },
+        }, "恢复环境变量默认") : null),
+    statusLine,
+    testResult,
+  );
 }
 
 async function loadMetrics(pre) {

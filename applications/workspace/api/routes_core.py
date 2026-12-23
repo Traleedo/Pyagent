@@ -28,7 +28,7 @@ def health(request: Request):
     return {
         "status": "ok",
         "workspaces": len(store.list_workspaces()),
-        "model": request.app.state.model_config.as_dict(),
+        "model": request.app.state.model_settings.effective().as_dict(),
         "version": "workspace-0.1",
     }
 
@@ -36,7 +36,13 @@ def health(request: Request):
 @router.get("/settings")
 def get_settings(request: Request):
     """Effective environment/settings view (key material never included)."""
-    model = request.app.state.model_config.as_dict()
+    settings = request.app.state.model_settings
+    model = settings.effective().as_dict()
+    override = settings.override()
+    model["source"] = "saved" if override else "env"
+    model["has_override"] = bool(override)
+    model["env_api_base"] = config.ModelConfig.from_env().api_base
+    model["env_model_id"] = config.ModelConfig.from_env().model_id
     return {
         "model": model,
         "server": {
@@ -45,6 +51,59 @@ def get_settings(request: Request):
         },
         "home": str(config.workspace_home()),
     }
+
+
+class ModelSettingsIn(BaseModel):
+    """Partial update: ``None`` keeps the current value, ``""`` clears the
+    field (falls back to environment). The API key is stored only in the
+    local metadata DB and never sent back to the browser."""
+
+    api_key: str | None = Field(default=None, max_length=200)
+    api_base: str | None = Field(default=None, max_length=300)
+    model_id: str | None = Field(default=None, max_length=120)
+    clear_key: bool = False
+    reset: bool = False
+
+
+@router.put("/settings/model")
+def put_model_settings(body: ModelSettingsIn, request: Request):
+    if body.api_base and not body.api_base.startswith(("http://", "https://")):
+        raise HTTPException(422, "api_base 必须以 http(s):// 开头")
+    settings = request.app.state.model_settings
+    override = settings.save_override(
+        api_key=body.api_key, api_base=body.api_base, model_id=body.model_id,
+        clear_key=body.clear_key, reset=body.reset,
+    )
+    request.app.state.model_factory.invalidate()  # next runs use new credentials
+    effective = settings.effective()
+    return {
+        "override_keys": sorted(override.keys()),
+        "model": effective.as_dict(),
+    }
+
+
+@router.post("/settings/model/test")
+def test_model_settings(body: ModelSettingsIn, request: Request):
+    """Probe the provider with the submitted (or saved) credentials: cheap
+    models.list() call. Returns ok/error for the UI badge — never raises."""
+    settings = request.app.state.model_settings
+    saved = settings.effective()
+    api_key = body.api_key or saved.api_key
+    api_base = body.api_base or saved.api_base
+    model_id = body.model_id or saved.model_id
+    if not api_key:
+        return {"ok": False, "error": "API Key 未设置"}
+    try:
+        from pyagent.model.models import OpenAIModel
+
+        probe = OpenAIModel(model_id=model_id, api_base=api_base, api_key=api_key)
+        models = probe.client.models.list()
+        sample = [m.id for m in getattr(models, "data", [])][:5]
+        return {"ok": True, "model_id": model_id, "api_base": api_base,
+                "sample_models": sample}
+    except Exception as e:  # noqa: BLE001 — report, don't raise
+        detail = f"{type(e).__name__}: {e}"
+        return {"ok": False, "error": detail[:300]}
 
 
 @router.get("/metrics")

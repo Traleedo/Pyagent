@@ -132,3 +132,11 @@ def test_workflow_definition_instance_execution_events(store):
         outputs={"n1": "ok"}, node_states={"n1": "success"}, timing={"total_ms": 5.0})
     assert done["status"] == "success"
     assert done["outputs"] == {"n1": "ok"}
+
+
+def test_app_settings_roundtrip(store):
+    assert store.get_app_setting("model") is None
+    store.set_app_setting("model", {"api_key": "sk-abc", "api_base": "https://x.example"})
+    assert store.get_app_setting("model")["api_key"] == "sk-abc"
+    store.set_app_setting("model", None)  # delete
+    assert store.get_app_setting("model") is None

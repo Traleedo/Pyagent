@@ -51,9 +51,13 @@ def create_app() -> FastAPI:
     app.state.store = WorkspaceStore(config.metadata_db_path())
     app.state.store.set_up()
     app.state.broker = EventBroker()
-    app.state.model_config = config.ModelConfig.from_env()
     app.state.server_config = config.ServerConfig.from_env()
-    app.state.model_factory = ModelFactory()
+    # Model provider: saved UI override (app_settings) > env fallback — the
+    # Settings page reconfigures it at runtime; factory caches are invalidated.
+    app.state.model_settings = config.ModelSettings(app.state.store)
+    app.state.model_factory = ModelFactory(
+        config_provider=app.state.model_settings.effective
+    )
     store = app.state.store
     app.state.metrics_registry = MetricsRegistry()
     app.state.plugin_service = PluginService(store)

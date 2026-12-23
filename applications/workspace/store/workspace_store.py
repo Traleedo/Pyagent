@@ -197,6 +197,11 @@ class WorkspaceStore:
                     created_at   REAL NOT NULL,
                     UNIQUE(execution_id, seq)
                 );
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key        TEXT PRIMARY KEY,
+                    value_json TEXT,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
             self.conn.commit()
@@ -901,3 +906,27 @@ class WorkspaceStore:
             }
             for r in rows
         ]
+
+    # ------------------------------------------------------------------
+    # app-level key/value settings (model provider override, …)
+    # ------------------------------------------------------------------
+
+    def get_app_setting(self, key: str) -> Any:
+        with self.lock:
+            row = self._row(
+                self.conn.execute("SELECT value_json FROM app_settings WHERE key=?", (key,))
+            )
+        return _loads(row["value_json"], None) if row else None
+
+    def set_app_setting(self, key: str, value: Any) -> None:
+        with self.lock:
+            if value is None:
+                self.conn.execute("DELETE FROM app_settings WHERE key=?", (key,))
+            else:
+                self.conn.execute(
+                    "INSERT INTO app_settings(key, value_json, updated_at) VALUES(?,?,?)"
+                    " ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,"
+                    " updated_at=excluded.updated_at",
+                    (key, _dumps(value), _now()),
+                )
+            self.conn.commit()

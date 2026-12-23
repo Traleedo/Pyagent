@@ -115,3 +115,59 @@ def test_plugins_tools_and_logs_endpoints(client):
 
     # tool logs endpoint works (empty until a real tool call)
     assert client.get(f"/api/workspaces/{workspace_id}/tool-logs").json() == []
+
+
+def test_model_settings_runtime_override(client, monkeypatch):
+    """No env key on this app instance → settings PUT lets chat start (the run
+    itself then fails against the fake provider, honestly, via run_failed)."""
+    import applications.workspace.main as wm
+
+    # remove the env key INSIDE the running app: clear + env fallback absent
+    monkeypatch.delenv("PYAGENT_API_KEY", raising=False)
+    client.put("/api/settings/model", json={"reset": True})
+    body = client.get("/api/settings").json()["model"]
+    assert body["source"] == "env" and body["api_key_set"] is False
+
+    # chat now refuses (no key anywhere)
+    workspaces = client.get("/api/workspaces").json()
+    workspace_id = workspaces[0]["workspace_id"]
+    agents = client.get(f"/api/workspaces/{workspace_id}/agents").json()
+    session = client.post(f"/api/workspaces/{workspace_id}/sessions",
+                          json={"agent_id": agents[0]["agent_id"]}).json()
+    resp = client.post(f"/api/sessions/{session['session_id']}/chat",
+                       json={"text": "hello"})
+    assert resp.status_code == 400
+
+    # save an override via the UI endpoint → factory invalidated → chat STARTS
+    resp = client.put("/api/settings/model", json={
+        "api_key": "sk-saved-key", "api_base": "https://api.deepseek.com",
+        "model_id": "deepseek-chat",
+    })
+    assert resp.status_code == 200
+    body = client.get("/api/settings").json()["model"]
+    assert body["source"] == "saved"
+    assert body["api_key_set"] is True
+    assert body["api_key_masked"].startswith("sk-***") and "sk-saved-key" not in __import__("json").dumps(body)
+
+    resp = client.post(f"/api/sessions/{session['session_id']}/chat",
+                       json={"text": "hello"})
+    assert resp.status_code == 200  # run starts; provider auth fails later (honest run_failed)
+
+    # validation
+    assert client.put("/api/settings/model",
+                      json={"api_base": "ftp://x"}).status_code == 422
+
+    # reset back to env
+    client.put("/api/settings/model", json={"reset": True})
+    assert client.get("/api/settings").json()["model"]["source"] == "env"
+
+    # offline test-connection path: unreachable base → ok:false (no raise)
+    result = client.post("/api/settings/model/test", json={
+        "api_key": "k", "api_base": "http://127.0.0.1:1", "model_id": "m"}).json()
+    assert result["ok"] is False and result["error"]
+
+    # missing key path
+    client.put("/api/settings/model", json={"reset": True})
+    result = client.post("/api/settings/model/test",
+                         json={"api_base": "http://127.0.0.1:1"}).json()
+    assert result["ok"] is False and "未设置" in result["error"]
