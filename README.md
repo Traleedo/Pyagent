@@ -4,7 +4,7 @@
 
 PyAgent is an independent, modular Python project for learning, designing, and building agent systems from the runtime layer up. Its goal is to provide a reusable foundation for model interaction, tool execution, context construction, run-state management, persistence, and—later—workflow orchestration and multi-agent collaboration.
 
-> **Project status: Architecture / early development.** This repository currently describes the intended architecture and implementation plan. The modules and capabilities below are design targets, not claims that the implementation is already complete. Installation instructions and public APIs will be added as the MVP becomes runnable.
+> **Project status: M0-M9 roadmap complete (340+ tests).** The full runtime is implemented and tested: bounded agent loop, tool runtime with permission gates, context engine, SQLite checkpointing, coding agent, planner/workflow engine, memory store, supervisor multi-agent, MCP integration (self-written + SDK transports), tracing/metrics, an eval harness, and an installable package with a `pyagent` CLI. See the roadmap below for per-milestone scope.
 
 ## Why PyAgent?
 
@@ -262,10 +262,10 @@ The first milestone is a dependable single-agent runtime, not a full-featured au
 - [x] **M3 — Context Engine:** context builder, token budgeting, tool-output handling, basic history trimming.
 - [x] **M4 — State & Persistence:** session/run state, SQLite checkpoint, pause/resume semantics.
 - [x] **M5 — Coding Agent:** workspace-aware file tools, code search, controlled shell, edit and test workflow.
-- [ ] **M6 — Planning & Workflow:** task decomposition, DAG validation, conditional routing, scheduling.
-- [ ] **M7 — Memory:** persistent memory, retrieval, update and expiration policies.
-- [ ] **M8 — Multi-Agent:** supervisor, workers, task dispatch, communication and aggregation.
-- [ ] **M9 — Integrations & production hardening:** MCP client, tracing, metrics, evaluation, packaging and deployment.
+- [x] **M6 — Planning & Workflow:** task decomposition, DAG validation, conditional routing, scheduling.
+- [x] **M7 — Memory:** persistent memory, retrieval, update and expiration policies.
+- [x] **M8 — Multi-Agent:** supervisor, workers, task dispatch, communication and aggregation.
+- [x] **M9 — Integrations & production hardening:** MCP client (self-written stdio transport + optional official-SDK adapter behind one contract), tracing (JSONL spans, live + event-stream replay), metrics (labeled counters, cached-token accounting), evaluation harness, packaging (`pip install`, `pyagent` CLI), optional FastAPI service wrapper.
 
 ## Planned technology choices
 

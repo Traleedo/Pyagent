@@ -214,6 +214,18 @@ class TestEngine:
         assert result.outputs["flaky"] == "recovered"
         assert elapsed >= 0.5  # backoff between attempts happened
 
+    def test_kebab_case_node_id_template_renders(self):
+        """Regression (real-model run): jinja parses outputs.list-root as
+        subtraction — the engine must convert dot paths to bracket syntax."""
+        def ident(self, value): return value
+        engine = self.make_engine(count_files=ident, write=ident)
+        g = Graph(id="w", name="x", entry="count-files")
+        g.add_tool_node("count-files", "count_files", {"value": "2"}, next=["write"])
+        g.add_tool_node("write", "write", {"value": "{{ outputs.count-files | trim }}"})
+        result = engine.run(g)
+        assert result.status == "success"
+        assert result.outputs["write"] == "2"
+
     def test_diamond_levels_run(self):
         """B and C share level; D waits for both (structure-level check)."""
         levels_spec = {

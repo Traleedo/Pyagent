@@ -14,7 +14,12 @@ class TestTokenUsage:
 
     def test_dict(self):
         usage = TokenUsage(input_tokens=1, output_tokens=2)
-        assert usage.dict() == {"input_tokens": 1, "output_tokens": 2, "total_tokens": 3}
+        assert usage.dict() == {
+            "input_tokens": 1,
+            "output_tokens": 2,
+            "cached_tokens": 0,
+            "total_tokens": 3,
+        }
 
 
 class TestMessageRole:

@@ -7,7 +7,7 @@ from enum import Enum
 from logging import Logger
 from typing import Any, Callable
 
-from jinja2 import StrictUndefined, Template
+from jinja2 import Environment, StrictUndefined
 def parse_json_blob(json_blob: str) -> tuple[dict[str, str], str]:
     "Extracts the JSON blob from the input and returns the JSON data and the rest of the input."
     try:
@@ -194,14 +194,35 @@ def is_valid_name(name: str) -> bool:
     return name.isidentifier() and not keyword.iskeyword(name) if isinstance(name, str) else False
 
 
+#: Shared jinja environment for prompts AND workflow-argument templates.
+#: Custom filters beyond jinja's built-ins are registered here so the Planner
+#: only ever emits expressions the engine can actually evaluate.
+_JINJA_ENV = Environment(undefined=StrictUndefined)
+_JINJA_ENV.filters["splitlines"] = lambda value: str(value).splitlines()
+
+
 def populate_template(template: str, variables: dict[str, Any]) -> str:
     """Render a jinja template with strict variables (moved from runtime in M3:
     both the runtime and the context engine render prompt templates)."""
-    compiled_template = Template(template, undefined=StrictUndefined)
     try:
-        return compiled_template.render(**variables)
+        return _JINJA_ENV.from_string(template).render(**variables)
     except Exception as e:
         raise Exception(f"Error during jinja template rendering: {type(e).__name__}: {e}")
+
+
+def render_state_template(template: str, state: dict) -> str:
+    """Render a workflow-argument template against workflow state.
+
+    Model-authored templates use dot paths (``outputs.list-root``), but jinja
+    parses hyphens as subtraction (``list - root``) → UndefinedError. Convert
+    dot paths to bracket syntax (``outputs["list-root"]``) before rendering.
+    """
+    converted = re.sub(
+        r"\b(outputs|inputs)\.([A-Za-z0-9_\-]+)",
+        r'\1["\2"]',
+        template,
+    )
+    return populate_template(converted, state)
 
 def _get_json_schema_type(python_type) -> dict:
     """Map a Python type to its JSON-schema type equivalent (for tool argument validation)."""

@@ -25,7 +25,13 @@ from pyagent.memory import MemoryStore  # noqa: E402
 from pyagent.model.models import OpenAIModel  # noqa: E402
 from pyagent.state import CheckpointStore  # noqa: E402
 
-from agent import build_coding_agent, default_condenser  # noqa: E402
+try:
+    # Installed-package entry point (`pyagent` console script).
+    from .agent import build_coding_agent, default_condenser  # noqa: E402
+except ImportError:
+    # Direct script run (`python applications/coding_agent/cli.py`): this
+    # file's own directory is on sys.path, the sibling module is importable.
+    from agent import build_coding_agent, default_condenser  # noqa: E402
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

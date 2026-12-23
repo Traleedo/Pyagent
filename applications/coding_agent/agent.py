@@ -111,6 +111,8 @@ def build_coding_agent(
     memory_store: MemoryStore | None = None,
     auto_extract_memories: bool = True,
     memory_max_entries: int = 50,
+    tools_whitelist: set[str] | None = None,
+    name: str | None = None,
     verbosity_level: LogLevel = LogLevel.INFO,
     logger: AgentLogger | None = None,
 ) -> "CodingAgent":
@@ -173,6 +175,8 @@ def build_coding_agent(
         token_budget=token_budget,
         checkpoint_store=checkpoint_store,
         session_id=session_id,
+        name=name,
+        tools_whitelist=tools_whitelist,
         final_answer_checks=final_answer_checks,
         memory_store=memory_store,
         auto_extract_memories=auto_extract_memories,
