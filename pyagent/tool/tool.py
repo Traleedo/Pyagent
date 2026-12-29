@@ -48,6 +48,10 @@ class Tool(BaseTool):
     inputs: dict[str, dict[str,str|type|bool]]
     output_type: str
     output_schema:dict[str,Any] | None = None
+    #: Executor-level budget for THIS tool, overriding the executor's default
+    #: when a call legitimately runs long (a sub-agent delegation is a whole
+    #: agent run). ``None`` keeps the executor default.
+    execution_timeout: float | None = None
 
     def __init__(self,*args,**kwargs):
         self.is_initialized = False

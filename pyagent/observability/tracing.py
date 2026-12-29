@@ -168,6 +168,8 @@ class StepTraceCollector:
     # -- step callbacks (signature: callback(step, agent=agent)) ---------- #
 
     def on_step(self, step: ActionStep | PlanningStep | FinalAnswerStep, agent=None) -> None:
+        if self._run_closed:
+            return  # a finished collector is inert (it may still be hooked until detached)
         timing = getattr(step, "timing", None)
         start = getattr(timing, "start_time", 0.0) or 0.0
         end = getattr(timing, "end_time", None) or start
@@ -175,19 +177,33 @@ class StepTraceCollector:
         with self._lock:
             parent_id = self._run_span.span_id if self._run_span else None
             if isinstance(step, FinalAnswerStep):
+                # FinalAnswerStep is transient (no timing of its own): anchor
+                # the span to the last real step and carry the ANSWER TEXT —
+                # an empty zero-duration span reads like a failure.
+                import time as _time
+
+                now = _time.time()
+                answer_text = step.output if isinstance(step.output, str) else str(step.output or "")
                 span = Span(
                     name="final answer",
                     kind="answer",
                     trace_id=self.trace_id,
                     parent_span_id=parent_id,
-                    start_time=start,
-                    end_time=end,
+                    start_time=self._last_step_span.end_time if self._last_step_span else now,
+                    end_time=now,
+                    attributes={
+                        "answer_chars": len(answer_text),
+                        "answer": answer_text[:400],
+                    },
                 )
                 self._emit_span_locked(span)
                 return
 
             token_usage = getattr(step, "token_usage", None)
             error = getattr(step, "error", None)
+            error_text = (
+                f"{type(error).__name__}: {error}"[:300] if error is not None else None
+            )
             if isinstance(step, PlanningStep):
                 span = Span(
                     name=f"planning: {getattr(step, 'plan', '') or ''}".strip()[:72],
@@ -199,6 +215,7 @@ class StepTraceCollector:
                     status="error" if error else "ok",
                     attributes={
                         "tokens": _tokens_dict(token_usage),
+                        **({"error": error_text} if error_text else {}),
                     },
                 )
             else:  # ActionStep
@@ -215,6 +232,7 @@ class StepTraceCollector:
                     attributes={
                         "tool_calls": len(getattr(step, "tool_calls", None) or []),
                         "has_error": error is not None,
+                        **({"error": error_text} if error_text else {}),
                         "observation_chars": len(observations),
                         "tokens": _tokens_dict(token_usage),
                     },
@@ -245,6 +263,18 @@ def attach_tracing(
     for step_cls in _TRACED_STEP_CLASSES:
         agent.step_callbacks.register(step_cls, collector.on_step)
     return collector
+
+
+def detach_tracing(agent: "MultiStepAgent", collector: "StepTraceCollector | None") -> None:
+    """Unhook a collector after its run.
+
+    Agents are cached across runs (chat turns, repeated delegations to one
+    worker): without detaching, every earlier collector stays registered and
+    keeps writing later steps into its already-renamed trace file."""
+    if collector is None:
+        return
+    for step_cls in _TRACED_STEP_CLASSES:
+        agent.step_callbacks.unregister(step_cls, collector.on_step)
 
 
 # ---------------------------------------------------------------------- #

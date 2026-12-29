@@ -256,6 +256,17 @@ class TestToolExecutor:
         assert isinstance(result.error, AgentToolExecutionError)
         assert "timed out" in str(result.error)
 
+    def test_tool_can_declare_its_own_execution_timeout(self):
+        """A sub-agent delegation is a whole agent run: it must not die on the
+        executor's default just because that default fits quick tools."""
+        class PatientTool(SlowTool):
+            name = "patient"
+            execution_timeout = 5.0
+
+        executor = ToolExecutor(timeout=0.05)  # the default would kill SlowTool
+        result = executor.execute(PatientTool(), {"seconds": 0.3}, call_id="c4")
+        assert result.success and result.timed_out is False
+
 
 class TestToolDispatcher:
     def _dispatcher(self, permission_manager=None):

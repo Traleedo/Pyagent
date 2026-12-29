@@ -66,3 +66,11 @@ _m5_demo/
 
 # runtime checkpoint databases
 .pyagent/
+
+# workspace workbench runtime metadata
+.workspace/
+
+# local scratch & agent tooling
+/hello.py
+/mcp_probe/
+.zcode/

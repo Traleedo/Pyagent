@@ -4,7 +4,7 @@
 
 PyAgent is an independent, modular Python project for learning, designing, and building agent systems from the runtime layer up. Its goal is to provide a reusable foundation for model interaction, tool execution, context construction, run-state management, persistence, and—later—workflow orchestration and multi-agent collaboration.
 
-> **Project status: M0-M9 roadmap complete (340+ tests).** The full runtime is implemented and tested: bounded agent loop, tool runtime with permission gates, context engine, SQLite checkpointing, coding agent, planner/workflow engine, memory store, supervisor multi-agent, MCP integration (self-written + SDK transports), tracing/metrics, an eval harness, and an installable package with a `pyagent` CLI. See the roadmap below for per-milestone scope.
+> **Project status: M0-M10 roadmap complete (420+ tests).** The full runtime is implemented and tested: bounded agent loop, tool runtime with permission gates, context engine, SQLite checkpointing, coding agent, planner/workflow engine, memory store, supervisor multi-agent, MCP integration (self-written + SDK transports), tracing/metrics, an eval harness, and an installable package with a `pyagent` CLI. See the roadmap below for per-milestone scope.
 
 ## Why PyAgent?
 
@@ -266,6 +266,7 @@ The first milestone is a dependable single-agent runtime, not a full-featured au
 - [x] **M7 — Memory:** persistent memory, retrieval, update and expiration policies.
 - [x] **M8 — Multi-Agent:** supervisor, workers, task dispatch, communication and aggregation.
 - [x] **M9 — Integrations & production hardening:** MCP client (self-written stdio transport + optional official-SDK adapter behind one contract), tracing (JSONL spans, live + event-stream replay), metrics (labeled counters, cached-token accounting), evaluation harness, packaging (`pip install`, `pyagent` CLI), optional FastAPI service wrapper.
+- [x] **M10 — Product-grade toolset & agents (workspace app):** `python_exec` (isolated interpreter, dangerous-code approval gate), `web_fetch`/`web_search` (zero-dependency urllib; pluggable Tavily/Brave backends with keyless DuckDuckGo fallback, SSRF guard), `todo_write`/`todo_read` (session-persistent task list with UI panel), `apply_patch` (multi-file/multi-hunk unified diffs, atomic), `ask_user` (mid-run human questions via SSE cards + respond endpoint), `task` (ephemeral restricted subagent delegation), an interactive approval gate replacing the fail-closed placeholder (dangerous shell/python → approval card, timeout denies), and six Chinese preset role agents (assistant/coder/researcher/reviewer/planner/supervisor).
 
 ## Planned technology choices
 

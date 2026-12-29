@@ -15,9 +15,12 @@ Endpoints (all synchronous — one run per request, one agent per run):
 API key/base/model come from the same ``PYAGENT_*`` environment variables
 the CLI uses. This is a single-process learning service, not a production
 job queue: requests run inline, concurrency is your deployment's problem.
-"""
 
-from __future__ import annotations
+NOTE: no ``from __future__ import annotations`` here. FastAPI resolves string
+annotations against the MODULE globals; ``RunRequest`` is local to
+``create_app``, so a lazy annotation made ``POST /runs`` read its body as a
+required query parameter and answer 422 to every request.
+"""
 
 import os
 import sqlite3

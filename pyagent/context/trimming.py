@@ -9,6 +9,9 @@ the view is where shrinkage is allowed to happen):
 * :class:`MaskingCondenser` — old observations are *replaced* by a
   placeholder once they age out of the recent window. Step structure
   (tool calls, errors, final answers) is preserved; only verbosity dies.
+* :class:`TokenAwareMaskingCondenser` — the same placeholder, but aging is
+  driven by a token budget: nothing is masked while the request still fits,
+  then the oldest observations go first.
 
 Trimming bounds per-item size; masking/summarizing bound total size.
 Use them together: trim at ingestion-pressure, mask/summarize for history.
@@ -17,13 +20,14 @@ Use them together: trim at ingestion-pressure, mask/summarize for history.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import replace
 
 from ..memory.memory import ActionStep, MemoryStep
 from ..model.schema import ChatMessage, MessageRole
 from .base import View
 from .condenser import CondenserBase
-from .tokens import content_text
+from .tokens import MESSAGE_OVERHEAD_TOKENS, content_text, estimate_tokens_cjk_aware
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +172,102 @@ class MaskingCondenser(CondenserBase):
                 new_steps.append(step)
 
         logger.debug("MaskingCondenser masked %d observations (keep_recent=%d)", masked_count, self.keep_recent)
+        return View(
+            steps=new_steps,
+            summary=view.summary,
+            summary_offset=view.summary_offset,
+            condensation=view.condensation,
+        )
+
+
+class TokenAwareMaskingCondenser(CondenserBase):
+    """Masks the OLDEST observations first — and only once the view outgrows a token budget.
+
+    :class:`MaskingCondenser` keeps a fixed recent window, which for a coding
+    agent means a file read four steps ago is gone: the model re-reads the same
+    files in circles and never holds enough state to finish the job. This
+    variant keeps the WHOLE history visible until the estimated request size
+    crosses ``max_tokens`` (or the attached :class:`TokenBudget`), then masks
+    aged observations oldest-first until it fits again — bounded, but never
+    smaller than the budget allows. The ``keep_recent`` newest observations
+    are never masked, so the current step's evidence always survives.
+
+    Idempotent like its sibling: already-masked observations are skipped.
+    """
+
+    def __init__(
+        self,
+        max_tokens: int | None = None,
+        keep_recent: int = 4,
+        trimmer: ObservationTrimmer | None = None,
+        counter: Callable[[str | None], int] = estimate_tokens_cjk_aware,
+    ):
+        if max_tokens is not None and max_tokens <= 0:
+            raise ValueError(f"max_tokens must be positive, got {max_tokens}")
+        if keep_recent <= 0:
+            raise ValueError(f"keep_recent must be positive, got {keep_recent}")
+        self.max_tokens = max_tokens
+        self.keep_recent = keep_recent
+        # Size each observation the way the model will actually see it (after
+        # the builder's trimming), or the budget is spent on text never sent.
+        self.trimmer = trimmer
+        self.counter = counter
+
+    def _limit(self) -> int | None:
+        if self.max_tokens is not None:
+            return self.max_tokens
+        if self.budget is not None:
+            return self.budget.effective_input_limit()
+        return None
+
+    def _step_tokens(self, step: MemoryStep) -> int:
+        if self.trimmer is not None:
+            step = self.trimmer.trim_view(View(steps=[step])).steps[0]
+        return sum(MESSAGE_OVERHEAD_TOKENS + self.counter(content_text(m.content)) for m in step.to_messages())
+
+    def condense(self, view: View, agent_llm=None) -> View:
+        limit = self._limit()
+        if limit is None:
+            return view
+
+        # Measure once: masking a step only swaps its own contribution, so the
+        # running total never needs a re-render of the whole view.
+        sizes = [self._step_tokens(step) for step in view.steps]
+        total = sum(sizes)
+        if view.summary:
+            total += MESSAGE_OVERHEAD_TOKENS + self.counter(view.summary)
+        if total <= limit:
+            return view
+
+        observable = [
+            index
+            for index, step in enumerate(view.steps)
+            if isinstance(step, ActionStep)
+            and step.observations
+            and not step.observations.startswith(MASK_MARKER)
+        ]
+        candidates = observable[: -self.keep_recent] if len(observable) > self.keep_recent else []
+        if not candidates:
+            return view
+
+        new_steps = list(view.steps)
+        masked = 0
+        for index in candidates:  # oldest first
+            step = new_steps[index]
+            placeholder = (
+                f"{MASK_MARKER}: step {getattr(step, 'step_number', index)} "
+                f"produced {len(step.observations)} characters]"
+            )
+            new_steps[index] = replace(step, observations=placeholder)
+            total -= sizes[index] - self._step_tokens(new_steps[index])
+            masked += 1
+            if total <= limit:
+                break
+
+        logger.debug(
+            "TokenAwareMaskingCondenser masked %d/%d aged observations (limit=%d est=%d)",
+            masked, len(candidates), limit, total,
+        )
         return View(
             steps=new_steps,
             summary=view.summary,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.resources
+import re
 import textwrap
 import time
 import uuid
@@ -53,6 +54,19 @@ if TYPE_CHECKING:
 
 YELLOW_HEX = "#FFD700"
 
+#: Function-name grammar every OpenAI-compatible provider enforces on tools.
+#: A managed agent's ``name`` is sent as a tool name, so it has to match.
+_API_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _delegated_task_preview(arguments: Any, limit: int = 160) -> str:
+    """The delegated task, shortened. This error lands in the CALLER's context:
+    echoing a 13,000-character task back (tracked session) taught the caller
+    nothing it did not write itself, and crowded out the actual cause."""
+    task = arguments.get("task") if isinstance(arguments, dict) else arguments
+    text = str(task or "")
+    return text if len(text) <= limit else text[:limit] + "…"
+
 
 @dataclass
 class ToolCall:
@@ -78,6 +92,10 @@ class ToolOutput:
     is_final_answer: bool
     observation: str
     tool_call: ToolCall
+    #: Set when THIS call failed inside a parallel batch: the error is already
+    #: part of ``observation`` (scoped to its own call id); the loop raises it
+    #: as the step error after every sibling has reported.
+    error: AgentError | None = None
 
 class RunResult:
     output: Any | None
@@ -130,6 +148,7 @@ class MultiStepAgent(ABC):
         description: str | None = None,
         provide_run_summary: bool = False,
         final_answer_checks: list[Callable] | None = None,
+        max_reply_continuations: int = 0,
         return_full_result: bool = False,
         tool_timeout: float | None = 30.0,
         permission_manager: PermissionManager | None = None,
@@ -164,6 +183,7 @@ class MultiStepAgent(ABC):
         self.description = description
         self.provide_run_summary = provide_run_summary
         self.final_answer_checks = final_answer_checks if final_answer_checks is not None else []
+        self.max_reply_continuations = max(0, int(max_reply_continuations))
         self.return_full_result = return_full_result
         self.instructions = instructions
         self._setup_managed_agents(managed_agents)
@@ -239,6 +259,15 @@ class MultiStepAgent(ABC):
                     )
                 if agent.name is None:
                     raise ValueError("Managed agent must have a name.")
+                if not _API_TOOL_NAME.fullmatch(agent.name):
+                    # Fail at build time with the real cause: the name goes to the
+                    # provider as a tool name, and a non-ASCII one ("编码专家")
+                    # otherwise surfaces as an opaque HTTP 400 on the first step.
+                    raise ValueError(
+                        f"Managed agent name {agent.name!r} is sent to the model provider as a tool "
+                        "name and must match ^[A-Za-z0-9_-]+$ (ASCII letters, digits, '_' and '-'). "
+                        "Use an ASCII identifier as `name` and put the display text in `description`."
+                    )
                 self.managed_agents[agent.name] = agent
             for agent in self.managed_agents.values():
                 agent.inputs = {
@@ -298,6 +327,16 @@ class MultiStepAgent(ABC):
     def initialize_system_prompt(self) -> str:
         """To be implemented in child classes"""
         ...
+
+    def __call__(self, task: str, additional_args: dict | None = None, **kwargs) -> Any:
+        """Agent-as-tool: managed agents are handed to the model like tools
+        (``inputs``/``output_type`` are assigned in ``_setup_managed_agents``),
+        so the class has to be callable for a delegation to actually run.
+
+        Every delegation is a self-contained subtask, hence a fresh run."""
+        kwargs.pop("sanitize_inputs_outputs", None)
+        result = self.run(task=task, additional_args=additional_args, reset=True, return_full_result=True)
+        return result.output
     @property
     def system_prompt(self)-> str:
         return self.initialize_system_prompt()
@@ -935,10 +974,63 @@ class ToolCallingAgent(MultiStepAgent):
     def _step_stream(
         self, memory_step: ActionStep
     ) -> Generator[ChatMessageStreamDelta | ToolCall | ToolOutput | ActionOutput]:
-        memory_messages = self.write_memory_to_messages()
+        memory_step.model_input_messages = self.write_memory_to_messages().copy()
 
-        input_messages = memory_messages.copy()
-        memory_step.model_input_messages = input_messages
+        # A reply the step has to reject — empty, or a "final answer" the
+        # checks turn down ("Now I'll write the tests." with no tool call) —
+        # used to END the step as an error and cost a whole step of the budget.
+        # Models that narrate before every action lost a third to a half of
+        # their run that way (tracked: 25 of 80 coordinator steps, 35 of 80
+        # coder steps). With ``max_reply_continuations`` the model is re-prompted
+        # inside the SAME step instead; the budget only pays for what it did.
+        nudges: list[ChatMessage] = []
+        for attempt in range(self.max_reply_continuations + 1):
+            chat_message = yield from self._generate_reply(
+                memory_step, [*memory_step.model_input_messages, *nudges])
+            if chat_message.tool_calls:
+                for tool_call in chat_message.tool_calls:
+                    tool_call.function.arguments = self._normalize_tool_arguments(tool_call)
+                final_answer, got_final_answer = None, False
+                for output in self.process_tool_calls(chat_message, memory_step):
+                    yield output
+                yield ActionOutput(output=final_answer, is_final_answer=got_final_answer)
+                return
+
+            reply = content_text(chat_message.content).strip()
+            rejection: str | None = None
+            if not reply:
+                rejection = (
+                    "Model returned an empty reply. Either call a tool to continue "
+                    "working, or provide a substantive final answer."
+                )
+            elif self.final_answer_checks:
+                try:
+                    self._validate_final_answer(chat_message.content)
+                except AgentError as e:
+                    rejection = str(e)
+            if rejection is None or attempt >= self.max_reply_continuations:
+                if rejection is not None and not reply:
+                    raise AgentParsingError(rejection, self.logger)
+                # A non-empty reply is yielded as the final answer: the caller
+                # re-runs the checks, so a still-rejected one is recorded as a
+                # step error exactly as before.
+                yield ActionOutput(output=chat_message.content, is_final_answer=True)
+                return
+            # Same shape the model sees for an errored step, minus the lost step.
+            nudges.append(ChatMessage(
+                role=MessageRole.TOOL_RESPONSE,
+                content=[{"type": "text", "text": (
+                    f"Error:\n{rejection}\nNow let's retry: take care not to repeat previous errors! "
+                    "If you have retried several times, try a completely different approach."
+                )}],
+            ))
+
+    def _generate_reply(
+        self, memory_step: ActionStep, input_messages: list[ChatMessage]
+    ) -> Generator[ChatMessageStreamDelta, None, ChatMessage]:
+        """One model call for ``memory_step``: yields the stream deltas as they
+        arrive and returns the reply. Records it on the step; token usage adds
+        up over in-step continuations."""
         try:
             if self.stream_outputs and hasattr(self.model, "generate_stream"):
                 output_stream = self.model.generate_stream(
@@ -968,37 +1060,39 @@ class ToolCallingAgent(MultiStepAgent):
                     title="Output message of the LLM:",
                     level=LogLevel.DEBUG,
                 )
-            memory_step.model_output_message = chat_message
-            memory_step.model_output = chat_message.content
-            memory_step.token_usage = chat_message.token_usage
         except Exception as e:
             raise AgentGenerationError(f"Error while generating output:\n{e}", self.logger) from e
-        
-        if chat_message.tool_calls:
-            # Tool-calling step: execute every requested tool and append observations.
-            for tool_call in chat_message.tool_calls:
-                tool_call.function.arguments = parse_json_if_needed(tool_call.function.arguments)
-            final_answer, got_final_answer = None, False
-            for output in self.process_tool_calls(chat_message, memory_step):
-                yield output
-        else:
-            # Plan B termination: a reply without tool calls IS the final answer —
-            # but ONLY a substantive one. An empty reply (None / "" / whitespace,
-            # or content blocks with no text) is a parsing error: bounce it back
-            # to the model instead of terminating the run mid-task.
-            reply = content_text(chat_message.content).strip()
-            if not reply:
-                raise AgentParsingError(
-                    "Model returned an empty reply. Either call a tool to continue "
-                    "working, or provide a substantive final answer.",
-                    self.logger,
-                )
-            final_answer = chat_message.content
-            got_final_answer = True
-        yield ActionOutput(
-            output=final_answer,
-            is_final_answer=got_final_answer,
-        )
+
+        memory_step.model_input_messages = input_messages
+        memory_step.model_output_message = chat_message
+        memory_step.model_output = chat_message.content
+        usage = chat_message.token_usage
+        if usage is not None and memory_step.token_usage is not None:
+            usage = TokenUsage(
+                input_tokens=usage.input_tokens + memory_step.token_usage.input_tokens,
+                output_tokens=usage.output_tokens + memory_step.token_usage.output_tokens,
+                cached_tokens=usage.cached_tokens + memory_step.token_usage.cached_tokens,
+            )
+        memory_step.token_usage = usage
+        return chat_message
+
+    def _normalize_tool_arguments(self, tool_call: ChatMessageToolCall) -> Any:
+        """Parsed arguments for one requested call, with the provider quirk that
+        wraps them in the calling envelope undone: ``{"arguments": {"command":
+        ...}}``. Recovered only when unambiguous — the single key is literally
+        ``arguments`` and the target does not itself take an ``arguments`` input
+        (five such calls failed in a tracked session; the model lost a step to
+        each before "fixing its nesting mistake")."""
+        arguments = parse_json_if_needed(tool_call.function.arguments)
+        target = self.tools.get(tool_call.function.name) or self.managed_agents.get(tool_call.function.name)
+        if (
+            isinstance(arguments, dict)
+            and set(arguments) == {"arguments"}
+            and isinstance(arguments["arguments"], dict)
+            and "arguments" not in (getattr(target, "inputs", None) or {})
+        ):
+            return arguments["arguments"]
+        return arguments
 
 
     def process_tool_calls(
@@ -1041,6 +1135,29 @@ class ToolCallingAgent(MultiStepAgent):
 
         # Process tool calls in parallel
         outputs = {}
+        first_error: AgentError | None = None
+
+        def collect(tool_call: ToolCall, run: Callable[[], ToolOutput]) -> ToolOutput:
+            """One failing call must not swallow its siblings: the failure is
+            recorded against its OWN call id and the batch keeps going. The
+            first error is re-raised once every result is in, so the step
+            still ends as an error step (same contract as a single failing
+            call) — but with every sibling observation preserved on it."""
+            nonlocal first_error
+            try:
+                return run()
+            except AgentError as error:
+                if first_error is None:
+                    first_error = error
+                return ToolOutput(
+                    id=tool_call.id,
+                    output=None,
+                    is_final_answer=False,
+                    observation=f"Error for call {tool_call.id} ({tool_call.name}): {error}",
+                    tool_call=tool_call,
+                    error=error,
+                )
+
         if len(parallel_calls) == 1:
             # If there's only one call, process it directly
             tool_call = parallel_calls[0]
@@ -1055,7 +1172,8 @@ class ToolCallingAgent(MultiStepAgent):
                     ctx = copy_context()
                     futures[executor.submit(ctx.run, process_single_tool_call, tool_call)] = index
                 for future in as_completed(futures):
-                    tool_output = future.result()
+                    tool_call = parallel_calls[futures[future]]
+                    tool_output = collect(tool_call, future.result)
                     outputs[futures[future]] = tool_output
                     yield tool_output
 
@@ -1066,6 +1184,8 @@ class ToolCallingAgent(MultiStepAgent):
         memory_step.observations = (
             memory_step.observations.rstrip("\n") if memory_step.observations else memory_step.observations
         )
+        if first_error is not None:
+            raise first_error
 
     def _checkpoint_tool_execution(
         self,
@@ -1138,7 +1258,8 @@ class ToolCallingAgent(MultiStepAgent):
                         effective_call_id, tool_name, arguments, None, ToolExecutionStatus.FAILED
                     )
                 raise AgentToolExecutionError(
-                    f"Error executing request to team member '{tool_name}' with arguments {str(arguments)}: {e}\n"
+                    f"Error executing request to team member '{tool_name}' with task "
+                    f"'{_delegated_task_preview(arguments)}': {e}\n"
                     "Please try again or request to another team member",
                     self.logger,
                 ) from e

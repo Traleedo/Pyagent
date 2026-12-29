@@ -47,6 +47,9 @@ def test_health_and_runs_endpoints(tmp_path, monkeypatch):
     assert client.get("/runs/missing").status_code == 404
 
     # Seed one persisted run; GET endpoints must see it without any agent.
+    # (The service only creates .pyagent/ when a run is built — an empty
+    # workspace has no directory yet.)
+    (tmp_path / ".pyagent").mkdir(parents=True, exist_ok=True)
     store = CheckpointStore(sqlite3.connect(str(tmp_path / ".pyagent" / "checkpoints.db")))
     store.set_up()
     store.put(

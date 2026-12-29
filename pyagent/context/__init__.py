@@ -15,6 +15,7 @@ from .tokens import (
     content_text,
     count_messages_tokens,
     estimate_tokens,
+    estimate_tokens_cjk_aware,
     get_total_token_count,
     message_tokens,
     view_token_count,
@@ -23,6 +24,7 @@ from .trimming import (
     DEFAULT_MAX_OBSERVATION_CHARS,
     MaskingCondenser,
     ObservationTrimmer,
+    TokenAwareMaskingCondenser,
     trim_middle,
 )
 
@@ -37,6 +39,7 @@ __all__ = [
     "TokenBudget",
     "ObservationTrimmer",
     "MaskingCondenser",
+    "TokenAwareMaskingCondenser",
     "LLMSummarizer",
     "trim_middle",
     "DEFAULT_MAX_OBSERVATION_CHARS",
@@ -50,6 +53,7 @@ __all__ = [
     "maybe_truncate",
     # tokens
     "estimate_tokens",
+    "estimate_tokens_cjk_aware",
     "message_tokens",
     "count_messages_tokens",
     "view_token_count",

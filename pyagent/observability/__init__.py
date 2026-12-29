@@ -18,6 +18,7 @@ from .tracing import (
     StepTraceCollector,
     TraceSink,
     attach_tracing,
+    detach_tracing,
     export_run_trace,
 )
 
@@ -30,5 +31,6 @@ __all__ = [
     "JsonlTraceSink",
     "StepTraceCollector",
     "attach_tracing",
+    "detach_tracing",
     "export_run_trace",
 ]
