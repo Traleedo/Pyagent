@@ -45,10 +45,15 @@ class RetrievalCondenser(CondenserBase):
 
         [head steps] [summary] [retrieved block] [recent steps]
 
-    Scoring: cosine × slight recency boost, greedy MMR-style redundancy
-    penalty, noise gate at ``min_similarity``, neighbors expanded to a
-    contiguous window. With no embedder — or when any embed call fails —
-    this is exactly the inner condenser.
+    Relevance contract: the archive's best raw cosine must clear
+    ``min_similarity`` (block-level floor — with real embeddings unrelated
+    queries still score 0.3-0.5, so this floor is what keeps abstention
+    cases quiet), then candidates within ``relative_gate`` of the best
+    compete for ``top_k`` slots. Near-duplicates (cosine >=
+    ``duplicate_cos`` between stored vectors) collapse onto one slot, and
+    the later one wins: a knowledge update must not lose to the stale fact
+    it supersedes. With no embedder — or when any embed call fails — this
+    is exactly the inner condenser.
     """
 
     def __init__(
@@ -56,10 +61,12 @@ class RetrievalCondenser(CondenserBase):
         inner: CondenserBase,
         embedder: "Embedder",
         *,
-        top_k: int = 4,
-        min_similarity: float = 0.2,
+        top_k: int = 6,
+        min_similarity: float = 0.45,
+        relative_gate: float = 0.6,
+        duplicate_cos: float = 0.8,
         window: int = 1,
-        query_steps: int = 3,
+        query_steps: int = 1,
         max_step_chars: int = 600,
         max_block_chars: int = 3500,
     ):
@@ -67,10 +74,16 @@ class RetrievalCondenser(CondenserBase):
             raise ValueError(f"top_k must be positive, got {top_k}")
         if not 0.0 <= min_similarity < 1.0:
             raise ValueError(f"min_similarity must be in [0, 1), got {min_similarity}")
+        if not 0.0 < relative_gate <= 1.0:
+            raise ValueError(f"relative_gate must be in (0, 1], got {relative_gate}")
+        if not 0.0 < duplicate_cos <= 1.0:
+            raise ValueError(f"duplicate_cos must be in (0, 1], got {duplicate_cos}")
         self.inner = inner
         self.embedder = embedder
         self.top_k = top_k
         self.min_similarity = min_similarity
+        self.relative_gate = relative_gate
+        self.duplicate_cos = duplicate_cos
         self.window = window
         self.query_steps = query_steps
         self.max_step_chars = max_step_chars
@@ -127,25 +140,35 @@ class RetrievalCondenser(CondenserBase):
         scored = []
         for key, step in self._archive.items():
             cos = self._cosine(query_vec, self._vectors.get(key))
-            if cos is None or cos < self.min_similarity:
-                continue
-            recency = 0.6 + 0.4 * (key[0] / max(self._events - 1, 1))
-            scored.append((cos * recency, cos, key))
-        picked, picked_vecs = [], []
-        for score, cos, key in sorted(scored, key=lambda item: -item[0]):
+            if cos is not None:
+                recency = 0.6 + 0.4 * (key[0] / max(self._events - 1, 1))
+                scored.append((cos * recency, cos, key))
+        if not scored:
+            return view
+        best_cos = max(cos for _, cos, _ in scored)
+        if best_cos < self.min_similarity:
+            return view
+        best_score = max(score for score, _, _ in scored)
+        usable = [item for item in scored if item[0] >= self.relative_gate * best_score]
+
+        picked: list[list] = []  # entries: [score, cos, key]
+        for score, cos, key in sorted(usable, key=lambda item: -item[0]):
             if len(picked) >= self.top_k:
                 break
-            redundancy = max(
-                (self._cosine(self._vectors[key], pv) or 0.0) for pv in picked_vecs
-            ) if picked_vecs else 0.0
-            if score - 0.3 * redundancy < self.min_similarity:
+            match_index, match_cos = -1, 0.0
+            for i, entry in enumerate(picked):
+                similarity = self._cosine(self._vectors[key], self._vectors[entry[2]]) or 0.0
+                if similarity > match_cos:
+                    match_index, match_cos = i, similarity
+            if match_index >= 0 and match_cos >= self.duplicate_cos:
+                if key > picked[match_index][2]:
+                    picked[match_index] = [score, cos, key]
                 continue
-            picked.append(key)
-            picked_vecs.append(self._vectors[key])
+            picked.append([score, cos, key])
         if not picked:
             return view
 
-        positions = sorted({pos for key in picked for pos in self._neighbors(key)})
+        positions = sorted({pos for entry in picked for pos in self._neighbors(entry[2])})
         lines, used = [], 0
         for key in positions:
             text = f"[turn {key[0]}.{key[1]}] {step_to_text(self._archive[key])[: self.max_step_chars]}"
