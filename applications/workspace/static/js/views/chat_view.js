@@ -247,6 +247,36 @@ function appendPlanNote(plan) {
   scrollBottom();
 }
 
+function appendReflectionNote(reflection) {
+  const lines = [];
+  if (reflection && reflection.note) {
+    lines.push(reflection.note);
+  } else {
+    lines.push(`方向判断：${reflection && reflection.on_track === false ? "偏离，需要调整" : "正常"}`);
+    for (const issue of ((reflection && reflection.issues) || [])) lines.push(`问题：${issue}`);
+    for (const check of ((reflection && reflection.verify_actions) || [])) {
+      lines.push(`建议检查：${check.tool} ${JSON.stringify(check.arguments || {})}${check.why ? `（${check.why}）` : ""}`);
+    }
+    if (reflection && reflection.need_replan) lines.push("结论：需要重新规划");
+  }
+  const el = h("div", { class: "plan-note mb-8 reflection-note" },
+    h("div", { class: "plan-head", onclick: (e) => {
+      const b = e.currentTarget.parentElement.querySelector(".plan-body");
+      b.style.display = b.style.display === "none" ? "" : "none";
+    } }, "🔁 反思", h("span", { class: "grow" }), h("span", { class: "muted" }, "点击展开")),
+    h("div", { class: "plan-body" }, renderMarkdown(lines.join("\n\n"))));
+  appendToChat(el);
+  scrollBottom();
+}
+
+function appendReportNote(report) {
+  const el = h("div", { class: "plan-note mb-8 report-note" },
+    h("div", { class: "plan-head" }, "📣 进度汇报"),
+    h("div", { class: "plan-body" }, renderMarkdown(report || "")));
+  appendToChat(el);
+  scrollBottom();
+}
+
 /* ------------------------------------------------------------------ */
 /* landing (no session): type to start a new conversation              */
 /* ------------------------------------------------------------------ */
@@ -555,6 +585,12 @@ function handleEvent(event) {
     }
     case "planning_step":
       appendPlanNote(data.plan || "");
+      break;
+    case "reflection":
+      appendReflectionNote(data.reflection || {});
+      break;
+    case "progress_report":
+      appendReportNote(data.report || "");
       break;
     // --- M10 human-in-the-loop: approvals + ask_user -------------------
     case "approval_required":

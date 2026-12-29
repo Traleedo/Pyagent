@@ -28,7 +28,7 @@ from pyagent.core.errors import AgentError
 from pyagent.core.monitor import AgentLogger, LogLevel
 from pyagent.memory.memory import ActionStep
 from pyagent.model.models import BaseModel
-from pyagent.runtime.agents import ToolCallingAgent
+from pyagent.runtime.agents import StepPolicy, ToolCallingAgent
 from pyagent.runtime.schema import PromptTemplates
 from pyagent.state import CheckpointStore
 from pyagent.tool import PermissionManager, Tool
@@ -346,6 +346,7 @@ class WorkspaceAgent(ToolCallingAgent):
         tool_timeout: float = 60.0,
         managed_agents: list | None = None,
         planning_interval: int = 0,
+        step_policy: StepPolicy | None = None,
         strict_completion: bool = True,
         max_reply_continuations: int = 2,
     ) -> None:
@@ -388,6 +389,7 @@ class WorkspaceAgent(ToolCallingAgent):
             token_budget=token_budget,
             managed_agents=managed_agents,
             planning_interval=planning_interval or None,
+            step_policy=step_policy,
             stream_outputs=True,  # the workbench UI is event-driven end to end
             verbosity_level=LogLevel.ERROR,
             logger=AgentLogger(level=LogLevel.ERROR, console=_QUIET_CONSOLE),

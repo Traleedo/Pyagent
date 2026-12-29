@@ -235,15 +235,16 @@ class TestReporting:
         assert reports[0].to_messages() == []
         assert reports[0].to_messages(summary_mode=True) == []
 
-    def test_no_report_without_reporter(self):
+    def test_report_fires_without_reporter(self):
         model = PolicyFakeModel(actions=[
             tool_call_msg("calculator", {"a": 1, "b": 1}),
             tool_call_msg("calculator", {"a": 2, "b": 2}, call_id="call_2"),
             ChatMessage(role=MessageRole.ASSISTANT, content="done"),
         ])
         agent = ToolCallingAgent(tools=[DummyTool()], model=model, step_policy=StepPolicy(report_interval=2))
-        assert agent.run(task="no transport") == "done"
-        assert "report" not in model.kinds
+        assert agent.run(task="no transport, still reports") == "done"
+        assert model.kinds == ["action", "action", "report", "action"]
+        assert [s for s in agent.memory.steps if isinstance(s, ReportStep)]
 
 
 class TestPersistenceAndContext:

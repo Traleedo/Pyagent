@@ -100,19 +100,16 @@ class StepPolicy:
         if interval is not None and (not ctx["planned"] or ctx["steps_since_plan"] >= interval):
             return "plan"
         if self.reflect and ctx["reflections_used"] < self.max_reflections:
-            if (
-                ctx["consecutive_errors"] >= self.reflect_on_errors
-                or ctx["duplicate_call"]
-                or ctx["milestone"] is not None
-            ):
+            if ctx["consecutive_errors"] >= self.reflect_on_errors or ctx["duplicate_call"]:
                 return "reflect"
         if (
             self.report_interval is not None
-            and ctx["has_reporter"]
             and ctx["step_number"] > 1
             and ctx["steps_since_report"] >= self.report_interval
         ):
             return "report"
+        if self.reflect and ctx["reflections_used"] < self.max_reflections and ctx["milestone"] is not None:
+            return "reflect"
         return "action"
 
 #: Function-name grammar every OpenAI-compatible provider enforces on tools.
@@ -835,7 +832,6 @@ class MultiStepAgent(ABC):
             "milestone": milestone,
             "reflections_used": self._reflections_used,
             "forced": "reflect" if self._force_reflection else "plan" if self._force_plan else None,
-            "has_reporter": self.reporter is not None,
             "step_number": self.step_number,
         }
 

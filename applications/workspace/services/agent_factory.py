@@ -39,6 +39,7 @@ from pathlib import Path
 
 from pyagent.context import ObservationTrimmer, TokenAwareMaskingCondenser
 from pyagent.memory.memory import ActionStep, PlanningStep
+from pyagent.runtime.agents import StepPolicy
 from pyagent.state import CheckpointStore
 from pyagent.tool import (
     AskUserTool,
@@ -346,6 +347,7 @@ class AgentFactory:
             max_steps=int(agent_row.get("max_steps") or 40),
             managed_agents=managed_workers or None,
             planning_interval=int(agent_row.get("planning_interval") or 0),
+            step_policy=_step_policy_from_config(agent_row.get("config")),
             session_id=session_id or None,
         )
         # The intent gate reads the session task list: open items + a reply
@@ -445,6 +447,31 @@ class AgentFactory:
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+
+def _step_policy_from_config(config: dict | None) -> StepPolicy | None:
+    """Optional StepPolicy from an agent row's config:
+    ``{"step_policy": {"reflect": true, "report_interval": 2, ...}}``."""
+    raw = (config or {}).get("step_policy")
+    if not isinstance(raw, dict) or not raw:
+        return None
+    kwargs: dict = {}
+    if "reflect" in raw:
+        kwargs["reflect"] = bool(raw["reflect"])
+    if "reflect_on_errors" in raw:
+        kwargs["reflect_on_errors"] = int(raw["reflect_on_errors"])
+    if "reflect_at_remaining" in raw:
+        try:
+            kwargs["reflect_at_remaining"] = tuple(float(x) for x in raw["reflect_at_remaining"])
+        except (TypeError, ValueError):
+            pass
+    if "reflect_before_final" in raw:
+        kwargs["reflect_before_final"] = bool(raw["reflect_before_final"])
+    if "max_reflections" in raw:
+        kwargs["max_reflections"] = int(raw["max_reflections"])
+    if "report_interval" in raw:
+        kwargs["report_interval"] = int(raw["report_interval"]) or None
+    return StepPolicy(**kwargs)
+
 
 def _agent_call_name(agent_row: dict) -> str:
     """ASCII call name for an agent row.
