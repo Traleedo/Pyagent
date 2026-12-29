@@ -19,7 +19,7 @@ from pyagent.core.monitor import TokenUsage
 from pyagent.memory.memory import ActionStep, FinalAnswerStep, PlanningStep, TaskStep
 from pyagent.model.models import BaseModel
 from pyagent.model.schema import ChatMessage, MessageRole
-from pyagent.runtime.agents import RunResult, ToolCallingAgent
+from pyagent.runtime.agents import RunResult, ToolCallingAgent, ToolOutput
 from pyagent.tool import Tool
 
 
@@ -128,6 +128,87 @@ class TestPlanBTermination:
         assert agent.run(task="Call a ghost tool") == "ok"
         errors = [s.error for s in agent.memory.steps if getattr(s, "error", None)]
         assert errors and isinstance(errors[0], AgentToolExecutionError)
+
+
+class CountingTool(Tool):
+    name = "counter"
+    description = "Adds two numbers and counts its calls."
+    inputs = {
+        "a": {"type": "integer", "description": "First number."},
+        "b": {"type": "integer", "description": "Second number."},
+    }
+    output_type = "integer"
+    calls = 0
+
+    def forward(self, a: int, b: int) -> int:
+        type(self).calls += 1
+        return a + b
+
+
+class TestParallelToolFailureIsolation:
+    def test_one_failing_call_keeps_its_siblings_results(self):
+        """A parallel batch where one call fails used to abort the whole step:
+        the successful siblings' observations were dropped (the model had to
+        redo them) and the error read as if every pending call had failed."""
+        CountingTool.calls = 0
+        batch = ChatMessage(
+            role=MessageRole.ASSISTANT,
+            content=None,
+            tool_calls=[
+                {"id": "call_ok", "type": "function", "function": {"name": "counter", "arguments": {"a": 2, "b": 3}}},
+                {"id": "call_bad", "type": "function", "function": {"name": "explode", "arguments": {}}},
+                {"id": "call_ok2", "type": "function", "function": {"name": "counter", "arguments": {"a": 10, "b": 20}}},
+            ],
+        )
+        model = FakeModel([batch, ChatMessage(role=MessageRole.ASSISTANT, content="recovered")])
+        agent = ToolCallingAgent(tools=[CountingTool(), ExplodingTool()], model=model)
+        elements = list(agent.run(task="Run a batch", stream=True, reset=True))
+
+        step = next(s for s in agent.memory.steps if isinstance(s, ActionStep))
+        assert isinstance(step.error, AgentToolExecutionError)  # the step still reports the failure
+        assert "5" in step.observations and "30" in step.observations  # siblings' results kept
+        assert "Error for call call_bad (explode)" in step.observations  # scoped to its own call id
+
+        outputs = [e for e in elements if isinstance(e, ToolOutput)]
+        assert {o.id for o in outputs} == {"call_ok", "call_bad", "call_ok2"}
+        assert [o.id for o in outputs if o.error is not None] == ["call_bad"]
+
+        assert CountingTool.calls == 2  # each call executed exactly once
+        # The model's NEXT request still contains the successful observations.
+        assert "5" in str([m.content for m in model.last_messages])
+
+
+class TestManagedAgents:
+    def test_delegation_actually_runs_the_worker(self):
+        """Workers are handed to the model as tools, so the agent class has to
+        be callable — the delegation path raised TypeError and had no test."""
+        worker = ToolCallingAgent(
+            tools=[], name="helper",
+            model=FakeModel([ChatMessage(role=MessageRole.ASSISTANT, content="sub-result")]),
+        )
+        model = FakeModel(
+            [
+                tool_call_msg("helper", {"task": "summarize X"}),
+                ChatMessage(role=MessageRole.ASSISTANT, content="done"),
+            ]
+        )
+        boss = ToolCallingAgent(tools=[], model=model, name="boss", managed_agents=[worker])
+
+        assert boss.run(task="delegate") == "done"
+        step = next(s for s in boss.memory.steps if isinstance(s, ActionStep))
+        assert "sub-result" in step.observations
+        assert worker.task == "summarize X"  # the worker really ran the subtask
+
+    def test_worker_name_is_the_tool_name_the_provider_sees(self):
+        boss = ToolCallingAgent(tools=[], model=FakeModel(), name="boss",
+                                managed_agents=[ToolCallingAgent(tools=[], model=FakeModel(), name="helper")])
+        names = [t.name for t in boss.tools_and_managed_agents]
+        assert names == ["helper"]
+
+    def test_non_ascii_worker_name_fails_at_build_not_with_a_provider_400(self):
+        worker = ToolCallingAgent(tools=[], model=FakeModel(), name="编码专家")
+        with pytest.raises(ValueError, match="编码专家"):
+            ToolCallingAgent(tools=[], model=FakeModel(), managed_agents=[worker])
 
 
 class TestAgentConstruction:

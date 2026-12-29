@@ -34,9 +34,12 @@ class ToolExecutor:
 
     def execute(self, tool: Tool, arguments: Any, call_id: str = "") -> ToolResult:
         start = time.perf_counter()
+        # A tool that legitimately runs long (sub-agent delegation) declares its
+        # own budget; everything else gets the executor default.
+        timeout = getattr(tool, "execution_timeout", None) or self.timeout
         future = self._pool.submit(self._invoke, tool, arguments)
         try:
-            output = future.result(timeout=self.timeout)
+            output = future.result(timeout=timeout)
             return ToolResult(
                 tool_name=tool.name,
                 call_id=call_id,
@@ -45,7 +48,7 @@ class ToolExecutor:
             )
         except FuturesTimeoutError:
             error = AgentToolExecutionError(
-                f"Tool '{tool.name}' timed out after {self.timeout} seconds and did not complete.\n"
+                f"Tool '{tool.name}' timed out after {timeout} seconds and did not complete.\n"
                 "Please try again with a faster tool or a narrower request.",
                 self.logger,
             )

@@ -11,6 +11,8 @@ blow up the context — M3 trimming is the backstop, not the first line.
 
 from __future__ import annotations
 
+import locale
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -26,18 +28,76 @@ GREP_MAX_RESULTS = 100
 GLOB_MAX_RESULTS = 200
 SHELL_MAX_OUTPUT_CHARS = 4000
 
+#: Windows verbatim (extended-length) path prefixes. ``Path.resolve()`` comes
+#: back with one for a path that did not exist a moment ago — typically
+#: because a sibling parallel ``write_file`` just created the parent
+#: directory — and CPython only strips it again when both failed lookups
+#: raise the SAME error code. Such a path then compares unequal to the root.
+_EXTENDED_PREFIX = "\\\\?\\"
+_EXTENDED_UNC_PREFIX = "\\\\?\\UNC\\"
+
+
+def canonical_path(path: Path) -> Path:
+    """Path without a Windows ``\\\\?\\`` verbatim prefix (identity elsewhere)."""
+    text = str(path)
+    if text.startswith(_EXTENDED_UNC_PREFIX):
+        return Path("\\\\" + text[len(_EXTENDED_UNC_PREFIX) :])
+    if text.startswith(_EXTENDED_PREFIX):
+        return Path(text[len(_EXTENDED_PREFIX) :])
+    return path
+
+
+def _system_output_encoding() -> str:
+    """Code page native tools write to a pipe (cmd.exe built-ins on Windows)."""
+    if os.name == "nt":
+        return "oem"  # CP_OEMCP — cp936 on Chinese Windows
+    return locale.getpreferredencoding(False)
+
+
+def decode_process_output(data: bytes | None) -> str:
+    """Decode captured process output without turning it into mojibake.
+
+    Children disagree on the encoding: UTF-8 files echoed by ``type`` and
+    Python under UTF-8 mode write UTF-8, while cmd.exe built-ins and most
+    native tools write the OEM code page. Decoding everything as UTF-8 made
+    every system message unreadable — exactly the text the model needs to
+    understand a failure. Per line: UTF-8 when the line is valid UTF-8,
+    otherwise the system code page.
+    """
+    if not data:
+        return ""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    fallback = _system_output_encoding()
+    decoded = []
+    for raw in data.splitlines(keepends=True):
+        try:
+            decoded.append(raw.decode("utf-8"))
+        except UnicodeDecodeError:
+            try:
+                decoded.append(raw.decode(fallback, errors="replace"))
+            except LookupError:  # exotic platforms without the "oem" codec
+                decoded.append(raw.decode(locale.getpreferredencoding(False), errors="replace"))
+    return "".join(decoded)
+
 
 class WorkspaceSandbox:
     """Path guard: resolves model-supplied paths against a fixed root."""
 
     def __init__(self, root: str | Path):
-        self.root = Path(root).resolve()
+        self.root = canonical_path(Path(root).resolve())
         self.root.mkdir(parents=True, exist_ok=True)
 
     def resolve(self, rel_path: str) -> Path:
-        """Resolve ``rel_path`` under the root; reject anything outside it."""
+        """Resolve ``rel_path`` under the root; reject anything outside it.
+
+        Both sides go through :func:`canonical_path` so the containment check
+        never depends on whether Windows happened to hand back a
+        ``\\\\?\\``-prefixed path for something that was just created."""
         candidate = Path(rel_path)
-        resolved = (candidate if candidate.is_absolute() else self.root / candidate).resolve()
+        resolved = canonical_path((candidate if candidate.is_absolute() else self.root / candidate).resolve())
         if resolved != self.root and self.root not in resolved.parents:
             raise ValueError(
                 f"Path escapes the workspace sandbox: {rel_path!r} resolves to "
@@ -163,11 +223,22 @@ class GrepTool(_WorkspaceTool):
         except re.error as e:
             raise ValueError(f"Invalid regular expression {pattern!r}: {e}") from e
         base = self.sandbox.resolve(path)
-        if not base.is_dir():
+        if base.is_file():
+            # A single named file is searched on its own (the model regularly
+            # greps one module; "Not a directory" taught it nothing).
+            candidates = [base]
+        elif base.is_dir():
+            candidates = sorted(base.rglob("*"))
+        elif base.exists():
             raise ValueError(f"Not a directory: {path}")
-
+        else:
+            # "Not a directory" for a file that does not exist (yet) sent the
+            # model looking for a path bug instead of at its own assumption.
+            raise ValueError(
+                f"Path not found: {path!r} (nothing of that name exists under the workspace)")
+        
         results: list[str] = []
-        for file in sorted(base.rglob("*")):
+        for file in candidates:
             if len(results) >= GREP_MAX_RESULTS:
                 break
             if not file.is_file():
@@ -227,6 +298,28 @@ class EditFileTool(_WorkspaceTool):
         return f"Edited {self.sandbox.relative(target)}: replaced {len(old_str)} chars with {len(new_str)} chars."
 
 
+#: Bash-isms cmd.exe cannot run. ``python -c "a << b"`` is a shift, not a
+#: heredoc — a heredoc opener ends its line, which is what we match.
+_POSIX_SHELL_SYNTAX = re.compile(
+    r"<<-?\s*['\"]?[A-Za-z_]\w*['\"]?\s*(\r?\n|$)"   # heredoc
+    r"|\$\(\s*[\w./-]+\s*\)"                          # $(cmd) substitution
+    r"|(?<![%\w$])\$\{\w+\}|(?<![%\w$])\$\w+\b"       # $VAR / ${VAR}
+    r"|2?>\s*/dev/"                                 # /dev/null redirect
+)
+
+_CMD_SHELL_HINT = (
+    "[shell] This is cmd.exe, not bash: heredocs (<<), $(...), $VAR and /dev/null do "
+    "not exist here (cmd uses %VAR% and 2>nul). Create or edit files with "
+    "write_file / apply_patch / edit_file; for a multi-line script, write it to a "
+    "file first, then run that file."
+)
+
+
+def _has_posix_shell_syntax(command: str) -> bool:
+    """True when ``command`` uses syntax that only a POSIX shell understands."""
+    return bool(_POSIX_SHELL_SYNTAX.search(command or ""))
+
+
 class ShellTool(_WorkspaceTool):
     """M5.3 minimal cut: workspace-cwd shell with hard timeout + bounded output.
 
@@ -245,11 +338,16 @@ class ShellTool(_WorkspaceTool):
     def __init__(self, sandbox: WorkspaceSandbox, timeout: float = 60.0):
         super().__init__(sandbox)
         self.timeout = timeout
+        self.execution_timeout = timeout  # the executor's bound follows the tool's own
 
     name = "shell"
     description = (
-        "Runs a shell command inside the workspace directory (cmd on Windows). "
-        "Hard timeout and truncated output. Use for running tests and builds. "
+        "Runs ONE command line through the OS shell inside the workspace directory "
+        "(cmd.exe on Windows: %VAR%, 2>nul — no heredocs, no $VAR, no /dev/null; "
+        "/bin/sh elsewhere). Use it to RUN things: tests, builds, installers. "
+        "Never to create or edit files — use write_file / edit_file / apply_patch "
+        "for that; a multi-line script goes into a file first, then is run. "
+        "Hard timeout and truncated output. "
         "May be disabled by the operator's permission policy."
     )
     inputs = {"command": {"type": "string", "description": "The command line to execute."}}
@@ -262,21 +360,22 @@ class ShellTool(_WorkspaceTool):
                 shell=True,
                 cwd=str(self.sandbox.root),
                 capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=self.timeout,
             )
         except subprocess.TimeoutExpired:
             return f"[shell] Command timed out after {self.timeout}s: {command}"
 
         parts = [f"[shell] exit code: {completed.returncode}"]
-        stdout = (completed.stdout or "").strip()
-        stderr = (completed.stderr or "").strip()
+        stdout = decode_process_output(completed.stdout).strip()
+        stderr = decode_process_output(completed.stderr).strip()
         if stdout:
             parts.append(f"--- stdout ---\n{stdout}")
         if stderr:
             parts.append(f"--- stderr ---\n{stderr}")
+        # A model that assumes bash burns step after step on cmd.exe ("此时不应有
+        # <<。") — name the trap so the next step takes the file tools instead.
+        if os.name == "nt" and completed.returncode != 0 and _has_posix_shell_syntax(command):
+            parts.append(_CMD_SHELL_HINT)
         text = "\n".join(parts)
         if len(text) > SHELL_MAX_OUTPUT_CHARS:
             head = text[: SHELL_MAX_OUTPUT_CHARS // 2]

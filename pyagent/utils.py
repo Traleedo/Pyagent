@@ -97,6 +97,7 @@ class Retrying:
         exponential_base: float = 2.0,
         jitter: bool = True,
         retry_predicate: Callable[[BaseException], bool] | None = None,
+        wait_for: Callable[[BaseException], float | None] | None = None,
         reraise: bool = False,
         before_sleep_logger: tuple[Logger, int] | None = None,
         after_logger: tuple[Logger, int] | None = None,
@@ -106,6 +107,7 @@ class Retrying:
         self.exponential_base = exponential_base
         self.jitter = jitter
         self.retry_predicate = retry_predicate
+        self.wait_for = wait_for
         self.reraise = reraise
         self.before_sleep_logger = before_sleep_logger
         self.after_logger = after_logger
@@ -152,7 +154,13 @@ class Retrying:
 
                 # Exponential backoff with jitter
                 # https://cookbook.openai.com/examples/how_to_handle_rate_limits#example-3-manual-backoff-implementation
-                delay *= self.exponential_base * (1 + self.jitter * random.random())
+                # A per-error start (``wait_for``) keeps short blips on a short
+                # curve while rate limits keep the long default one.
+                base = self.wait_for(e) if self.wait_for is not None else None
+                if base is not None:
+                    delay = base * (self.exponential_base ** (attempt_number - 1))
+                else:
+                    delay *= self.exponential_base * (1 + self.jitter * random.random())
 
                 # Log before sleeping
                 if self.before_sleep_logger:

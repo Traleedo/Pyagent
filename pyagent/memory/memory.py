@@ -277,6 +277,20 @@ class CallbackRegistry:
             self._callbacks[step_cls] = []
         self._callbacks[step_cls].append(callback)
 
+    def unregister(self, step_cls: Type[MemoryStep], callback: Callable) -> bool:
+        """Remove one previously registered callback.
+
+        Scoped hooks (a per-run trace collector) must be removable: an agent
+        instance outlives a single run, and a hook left behind keeps firing
+        for every later step."""
+        callbacks = self._callbacks.get(step_cls)
+        if not callbacks or callback not in callbacks:
+            return False
+        callbacks.remove(callback)
+        if not callbacks:
+            del self._callbacks[step_cls]
+        return True
+
     def callback(self, memory_step, **kwargs):
         """Call callbacks registered for a step type.
 

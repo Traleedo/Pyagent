@@ -17,10 +17,12 @@ from pyagent.context import (
     ObservationTrimmer,
     Reason,
     RecentStepsCondenser,
+    TokenAwareMaskingCondenser,
     TokenBudget,
     View,
     content_text,
     estimate_tokens,
+    estimate_tokens_cjk_aware,
     view_token_count,
     view_to_messages,
 )
@@ -436,6 +438,90 @@ class TestMaskingCondenser:
     def test_small_view_returned_unchanged(self):
         view = self._view(2)
         assert MaskingCondenser(keep_recent=2).condense(view) is view
+
+
+class TestTokenAwareMaskingCondenser:
+    """Budget-driven masking: the whole history stays visible until the request
+    outgrows the budget, then the OLDEST observations go first. (The fixed
+    keep-recent window above made workspace agents amnesic — they re-read the
+    same files in circles — which is the regression this class pins down.)"""
+
+    def _view(self, n: int, size: int = 1000) -> View:
+        return View(steps=[make_action(i + 1, f"obs{i + 1} ".ljust(size, "x")) for i in range(n)])
+
+    def test_history_stays_visible_while_it_fits(self):
+        view = self._view(12)
+        out = TokenAwareMaskingCondenser(max_tokens=10_000, keep_recent=2).condense(view)
+        assert out is view  # nothing masked, not even step 1 of 12
+        assert all(step.observations.startswith("obs") for step in out.steps)
+
+    def test_masks_oldest_first_and_only_as_much_as_needed(self):
+        view = self._view(6)  # ~1.5k estimated tokens
+        condenser = TokenAwareMaskingCondenser(max_tokens=1_400, keep_recent=2)
+        out = condenser.condense(view)
+        assert len(out) == 6  # structure preserved: no steps dropped
+        assert out.steps[0].observations.startswith("[observation omitted")
+        assert out.steps[1].observations.startswith("obs2")  # fits again after ONE mask
+        assert "obs6" in out.steps[5].observations
+
+    def test_keeps_masking_until_under_budget(self):
+        condenser = TokenAwareMaskingCondenser(max_tokens=1_000, keep_recent=2)
+        out = condenser.condense(self._view(6))
+        masked = [s.observations.startswith("[observation omitted") for s in out.steps]
+        assert masked == [True, True, True, False, False, False]
+
+    def test_recent_observations_are_protected(self):
+        # Over budget, but only the protected window carries observations: nothing to do.
+        view = self._view(4)
+        assert TokenAwareMaskingCondenser(max_tokens=10, keep_recent=4).condense(view) is view
+
+    def test_non_mutating_and_idempotent(self):
+        view = self._view(6)
+        condenser = TokenAwareMaskingCondenser(max_tokens=1_000, keep_recent=2)
+        out = condenser.condense(view)
+        assert view.steps[0].observations.startswith("obs1")  # memory untouched
+        assert condenser.condense(out) is out  # under budget now → stable, no re-mask
+
+    def test_rolling_view_masks_more_as_it_grows(self):
+        condenser = TokenAwareMaskingCondenser(max_tokens=1_400, keep_recent=2)
+        view = condenser.condense(self._view(6))
+        assert sum(s.observations.startswith("[observation omitted") for s in view.steps) == 1
+        view.steps.extend([make_action(7, "obs7 " + "x" * 995)])  # new step → over budget again
+        view = condenser.condense(view)
+        masked = [s.observations.startswith("[observation omitted") for s in view.steps]
+        assert masked == [True, True, False, False, False, False, False]
+
+    def test_no_limit_means_no_masking(self):
+        view = self._view(6)
+        assert TokenAwareMaskingCondenser(keep_recent=1).condense(view) is view  # no max_tokens, no budget
+
+    def test_attached_token_budget_drives_the_limit(self):
+        condenser = TokenAwareMaskingCondenser(keep_recent=2)
+        condenser.budget = TokenBudget(input_limit=800, output_reserve=100)  # effective 700
+        out = condenser.condense(self._view(6))
+        masked = [s.observations.startswith("[observation omitted") for s in out.steps]
+        assert masked == [True, True, True, True, False, False]
+
+    def test_sizes_are_measured_after_trimming(self):
+        # A giant observation the trimmer would cut does not count as giant.
+        trimmer = ObservationTrimmer(max_chars=100, keep_head=40, keep_tail=40)
+        view = View(steps=[make_action(1, "giant ".ljust(50_000, "y")), make_action(2, "small")])
+        out = TokenAwareMaskingCondenser(max_tokens=500, keep_recent=1, trimmer=trimmer).condense(view)
+        assert out is view
+
+    def test_validation(self):
+        with pytest.raises(ValueError):
+            TokenAwareMaskingCondenser(max_tokens=0)
+        with pytest.raises(ValueError):
+            TokenAwareMaskingCondenser(keep_recent=0)
+
+    def test_cjk_aware_estimate_is_heavier_than_chars_per_4(self):
+        # 400 CJK characters are ~267 tokens, not the 100 a chars/4 estimate reports.
+        assert estimate_tokens_cjk_aware("中文内容" * 100) == 267
+        assert estimate_tokens("中文内容" * 100) == 100
+        latin = "abcd" * 100
+        assert estimate_tokens_cjk_aware(latin) == estimate_tokens(latin) == 100
+        assert estimate_tokens_cjk_aware("") == 0
 
 
 class TestLLMSummarizer:

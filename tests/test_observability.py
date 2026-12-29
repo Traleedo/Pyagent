@@ -19,6 +19,7 @@ from pyagent.observability import (
     StepMetricsCollector,
     StepTraceCollector,
     attach_tracing,
+    detach_tracing,
     export_run_trace,
 )
 from pyagent.runtime.agents import ToolCall, ToolCallingAgent
@@ -165,8 +166,37 @@ def test_attach_tracing_live_run_span_sequence():
     assert step_span.parent_span_id == run_span.span_id
     assert step_span.attributes["tool_calls"] == 1
     assert step_span.attributes["tokens"]["input_tokens"] == 10
-    answer_span = sink.spans[1]
-    assert answer_span.parent_span_id == run_span.span_id
+
+
+def test_finished_collector_is_inert_and_can_be_detached():
+    """Agents are cached across runs (chat turns, repeated delegations to one
+    worker). A collector left hooked after its run used to keep appending
+    later steps to its already-renamed trace file."""
+    class PlainModel(BaseModel):
+        def generate(self, messages, **kwargs):
+            return ChatMessage(role=MessageRole.ASSISTANT, content="done")
+
+    agent = ToolCallingAgent(tools=[], model=PlainModel())
+
+    # Still hooked but finished: nothing more may be written through it.
+    first_sink = InMemoryTraceSink()
+    first = attach_tracing(agent, first_sink, task="first")
+    agent.run(task="first")
+    first.finish(status="ok")
+    closed_at = len(first_sink.spans)
+    agent.run(task="second")
+    assert len(first_sink.spans) == closed_at
+
+    # Detached: the next run gets exactly its own spans, once.
+    detach_tracing(agent, first)
+    second_sink = InMemoryTraceSink()
+    second = attach_tracing(agent, second_sink, task="third")
+    agent.run(task="third")
+    second.finish(status="ok")
+    detach_tracing(agent, second)
+    assert [s.kind for s in second_sink.spans] == ["step", "answer", "run"]
+    hooked = [cb for cbs in agent.step_callbacks._callbacks.values() for cb in cbs]
+    assert not [cb for cb in hooked if getattr(cb, "__name__", "") == "on_step"]
 
 
 def test_finish_is_idempotent_and_requires_start():
@@ -298,12 +328,45 @@ def test_final_answer_step_span_in_live_collector():
     import time
 
     collector.start(time.time())
-    answer = FinalAnswerStep(output="42")
-    answer.timing = Timing(start_time=5.0, end_time=5.1)
+    # a real step precedes the answer — the answer span anchors to its end
+    action = ActionStep(
+        step_number=1,
+        timing=Timing(start_time=5.0, end_time=5.1),
+        model_output="working",
+        is_final_answer=False,
+    )
+    collector.on_step(action)
+    answer = FinalAnswerStep(output="42 — 这是最终答案")
     collector.on_step(answer)
-    span = sink.spans[0]
-    assert span.kind == "answer"
+    assert [s.kind for s in sink.spans] == ["step", "answer"]
+    span = sink.spans[1]
     assert span.trace_id == "t123"
+    # M10.3: no more empty zero-duration answer spans — they carry the answer
+    # text and real timings (previously start=end=0.0, attributes={})
+    assert span.attributes["answer"] == "42 — 这是最终答案"
+    assert span.attributes["answer_chars"] > 0
+    assert span.start_time == 5.1 and span.end_time >= 5.1
+    assert span.duration is not None and span.duration >= 0
+
+
+def test_action_step_span_carries_error_text():
+    """The step span must record WHY it errored (has_error alone made trace
+    diagnosis impossible — the actual message was lost)."""
+    from pyagent.core.errors import AgentToolExecutionError
+
+    sink = InMemoryTraceSink()
+    collector = StepTraceCollector(sink, trace_id="t", task=None)
+    error = AgentToolExecutionError("tool 'shell' timed out after 60s", None)
+    step = ActionStep(
+        step_number=1,
+        timing=Timing(start_time=1.0, end_time=2.0),
+        error=error,
+    )
+    collector.on_step(step)
+    span = sink.spans[0]
+    assert span.status == "error"
+    assert span.attributes["has_error"] is True
+    assert "timed out after 60s" in span.attributes["error"]
 
 
 def test_planning_step_span_kind():

@@ -140,3 +140,64 @@ def test_app_settings_roundtrip(store):
     assert store.get_app_setting("model")["api_key"] == "sk-abc"
     store.set_app_setting("model", None)  # delete
     assert store.get_app_setting("model") is None
+
+
+# ---------------------------------------------------------------------------
+# M10.2 "product-grade by default": full capability defaults + one-shot upgrade
+# ---------------------------------------------------------------------------
+
+def test_new_agents_get_full_capability_defaults(store):
+    ws = store.create_workspace("w", "/tmp/w")
+    agent = store.create_agent(ws["workspace_id"], name="plain")
+    for flag in ("enable_file_tools", "enable_shell", "enable_python",
+                 "enable_web", "enable_tasks", "enable_subagents"):
+        assert agent[flag], f"{flag} should default ON"
+    assert agent["planning_interval"] == 4
+    # memory stays opt-in (cross-session state is a conscious choice)
+    assert not agent["enable_memory"]
+
+
+def test_full_defaults_upgrade_is_one_shot(store):
+    """Old rows upgrade to the full set exactly once; a user's later manual
+    opt-out survives restarts (guard marker in app_settings)."""
+    ws = store.create_workspace("w", "/tmp/w")
+    agent = store.create_agent(ws["workspace_id"], name="legacy")
+    # simulate an operator disabling web AFTER the upgrade
+    store.update_agent(agent["agent_id"], enable_web=0)
+    marker = store.conn.execute(
+        "SELECT value_json FROM app_settings WHERE key='agent_full_defaults_v1'"
+    ).fetchone()
+    assert marker is not None  # upgrade already applied at set_up
+
+    # re-running migration must NOT re-flip the manual opt-out
+    store._migrate()
+    assert store.get_agent(agent["agent_id"])["enable_web"] in (0, False)
+
+    # a genuinely OLD database (no marker) does get upgraded
+    store.conn.execute("DELETE FROM app_settings WHERE key='agent_full_defaults_v1'")
+    store.conn.execute("UPDATE agents SET enable_python=0, enable_web=0, enable_tasks=0,"
+                       " enable_file_tools=0, planning_interval=0")
+    store._migrate()
+    upgraded = store.get_agent(agent["agent_id"])
+    for flag in ("enable_file_tools", "enable_python", "enable_web", "enable_tasks"):
+        assert upgraded[flag], f"{flag} should be upgraded"
+    assert upgraded["planning_interval"] == 4
+
+
+def test_shell_enable_v2_migration_one_shot(store):
+    """v1 missed enable_shell (old 0s looked deliberate but were artifacts);
+    v2 flips it exactly once and never touches later manual opt-outs."""
+    ws = store.create_workspace("w", "/tmp/w")
+    agent = store.create_agent(ws["workspace_id"], name="legacy_shell_off",
+                               enable_shell=False)
+    assert store.get_agent(agent["agent_id"])["enable_shell"] in (0, False)
+
+    # simulate an old database missing the v2 marker
+    store.conn.execute("DELETE FROM app_settings WHERE key='agent_shell_enable_v2'")
+    store._migrate()
+    assert store.get_agent(agent["agent_id"])["enable_shell"] in (1, True)
+
+    # manual opt-out afterwards survives re-migration
+    store.update_agent(agent["agent_id"], enable_shell=0)
+    store._migrate()
+    assert store.get_agent(agent["agent_id"])["enable_shell"] in (0, False)

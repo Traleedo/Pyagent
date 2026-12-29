@@ -4,7 +4,10 @@ The sandbox is the security boundary (README security model): every test that
 matters here is an escape attempt that MUST be rejected before any I/O.
 """
 
+import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -22,8 +25,11 @@ from pyagent.tool import (
     ToolRegistry,
     WorkspaceSandbox,
     WriteFileTool,
+    canonical_path,
+    decode_process_output,
     scan_dangerous_shell_command,
 )
+from pyagent.tool.filesystem import _has_posix_shell_syntax
 
 
 @pytest.fixture()
@@ -56,6 +62,109 @@ class TestSandbox:
     def test_absolute_inside_path_allowed(self, sandbox):
         resolved = sandbox.resolve(str(sandbox.root / "src" / "app.py"))
         assert resolved == sandbox.root / "src" / "app.py"
+
+    def test_verbatim_prefixed_path_is_not_an_escape(self, sandbox, monkeypatch):
+        """CPython's ``realpath`` hands back a ``\\\\?\\``-prefixed path when a
+        file's parent directory appears between its two failed lookups — which
+        is exactly what two parallel ``write_file`` calls into ONE new directory
+        do. Both must land; neither may be rejected as an escape."""
+        real_resolve = Path.resolve
+
+        def racy_resolve(self, strict=False):
+            resolved = real_resolve(self, strict=strict)
+            # A not-yet-existing target → the prefixed form CPython can return.
+            return Path("\\\\?\\" + str(resolved)) if not resolved.exists() else resolved
+
+        monkeypatch.setattr(Path, "resolve", racy_resolve)
+        tool = WriteFileTool(sandbox)
+        with ThreadPoolExecutor(2) as pool:
+            writes = [pool.submit(tool.forward, f"pkg/new/mod_{i}.py", f"x = {i}\n") for i in range(2)]
+            assert all("Wrote" in future.result() for future in writes)
+        assert sorted(p.name for p in (sandbox.root / "pkg" / "new").iterdir()) == ["mod_0.py", "mod_1.py"]
+
+    def test_verbatim_prefix_still_cannot_hide_an_escape(self, sandbox, monkeypatch):
+        """Stripping the prefix must not weaken the boundary: a prefixed path
+        that really points outside the root is still rejected."""
+        real_resolve = Path.resolve
+
+        def prefixed_resolve(self, strict=False):
+            return Path("\\\\?\\" + str(real_resolve(self, strict=strict)))
+
+        monkeypatch.setattr(Path, "resolve", prefixed_resolve)
+        with pytest.raises(ValueError, match="escapes the workspace sandbox"):
+            sandbox.resolve("../outside.txt")
+
+
+def test_canonical_path_strips_verbatim_prefixes():
+    assert canonical_path(Path(r"\\?\D:\work\app\main.py")) == Path(r"D:\work\app\main.py")
+    assert canonical_path(Path(r"\\?\UNC\server\share\a.py")) == Path(r"\\server\share\a.py")
+    plain = Path("pkg") / "new" / "mod.py"
+    assert canonical_path(plain) is plain  # identity for ordinary paths
+
+
+class TestPosixShellSyntaxHint:
+    """cmd.exe is not bash. A model that assumes a POSIX shell burns step after
+    step on heredocs and ``$(...)`` ("此时不应有 <<。") — the observation must
+    name the shell and point at the file tools."""
+
+    @pytest.mark.parametrize("command", [
+        "python - <<'PYEOF'\nimport base64\nPYEOF",
+        "cat > app/main.py <<EOF\nfrom fastapi import FastAPI\nEOF",
+        "echo $(pwd) && ls",
+        "python $HOME/tools/gen.py",
+        "python ${HOME}/x.py",
+        "ls 2>/dev/null",
+        "python x.py > /dev/null",
+    ])
+    def test_bash_isms_are_detected(self, command):
+        assert _has_posix_shell_syntax(command)
+
+    @pytest.mark.parametrize("command", [
+        'python -c "print(1 << 3)"',      # a shift, not a heredoc
+        "echo %CD% && dir /b",            # cmd syntax
+        "pytest -q",                      # no shell syntax at all
+        "echo done",                      # plain text
+    ])
+    def test_plain_commands_are_not(self, command):
+        assert not _has_posix_shell_syntax(command)
+
+    @pytest.mark.skipif(os.name != "nt", reason="cmd.exe hint is Windows-only")
+    def test_failed_heredoc_on_cmd_gets_the_hint(self, sandbox):
+        tool = ShellTool(sandbox, timeout=20)
+        out = tool(command="python - <<'EOF'\nprint(1)\nEOF")
+        assert "exit code: 1" in out and "cmd.exe, not bash" in out
+        assert "write_file" in out
+
+    @pytest.mark.skipif(os.name != "nt", reason="cmd.exe hint is Windows-only")
+    def test_hint_only_for_failed_posix_commands(self, sandbox):
+        tool = ShellTool(sandbox, timeout=20)
+        assert "cmd.exe, not bash" not in tool(command="echo hello")  # succeeds
+        assert "cmd.exe, not bash" not in tool(command="definitely_not_a_command_xyz")  # fails, no bash-ism
+
+    def test_description_steers_file_writing_to_the_file_tools(self):
+        assert "write_file" in ShellTool.description and "apply_patch" in ShellTool.description
+        assert "cmd.exe" in ShellTool.description
+
+
+class TestProcessOutputDecoding:
+    def test_utf8_passthrough(self):
+        assert decode_process_output("中文 ok\n".encode("utf-8")) == "中文 ok\n"
+        assert decode_process_output(None) == decode_process_output(b"") == ""
+
+    def test_system_codepage_lines_stay_readable(self, monkeypatch):
+        # cmd.exe built-ins answer in the OEM code page (cp936 on Chinese Windows).
+        monkeypatch.setattr("pyagent.tool.filesystem._system_output_encoding", lambda: "gbk")
+        assert decode_process_output("找不到文件".encode("gbk")) == "找不到文件"
+
+    def test_mixed_output_decodes_line_by_line(self, monkeypatch):
+        monkeypatch.setattr("pyagent.tool.filesystem._system_output_encoding", lambda: "gbk")
+        data = "应用配置\n".encode("utf-8") + "找不到文件\r\n".encode("gbk")
+        assert decode_process_output(data) == "应用配置\n找不到文件\r\n"
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="cmd.exe writes the OEM code page")
+    def test_cmd_builtin_output_is_not_mojibake(self, sandbox):
+        result = ShellTool(sandbox, timeout=30).forward("dir no_such_file_xyz 2>&1")
+        assert "找不到文件" in result or "File Not Found" in result
 
 
 class TestReadWriteList:
@@ -107,6 +216,17 @@ class TestSearch:
         (cache / "junk.py").write_text("42 here\n", encoding="utf-8")
         result = GrepTool(sandbox).forward("42")
         assert "__pycache__" not in result
+
+    def test_grep_accepts_a_single_file_path(self, sandbox):
+        # The model regularly greps one module; "Not a directory" taught it nothing.
+        result = GrepTool(sandbox).forward("42", "src/util.py")
+        assert result == "src/util.py:1: VALUE = 42  # the answer"
+
+    def test_grep_missing_path_names_the_real_problem(self, sandbox):
+        # "Not a directory: tests/test_merge.py" (tracked session) sent the model
+        # hunting a path bug; the file simply did not exist yet.
+        with pytest.raises(ValueError, match="Path not found: 'ghost.py'"):
+            GrepTool(sandbox).forward("42", "ghost.py")
 
 
 class TestEditFile:

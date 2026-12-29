@@ -66,6 +66,33 @@ def is_rate_limit_error(exception: BaseException) -> bool:
     )
 
 
+#: First wait before retrying a dropped connection / timeout / 5xx (then it
+#: doubles). Rate limits keep the long RETRY_WAIT curve.
+TRANSIENT_RETRY_WAIT = 2.0
+
+
+def is_transient_provider_error(exception: BaseException) -> bool:
+    """Worth retrying: rate limits, and short blips — a dropped connection, a
+    timeout, a 5xx. Not billing, auth or validation errors: a 402 "Insufficient
+    Balance" only resolves when the operator tops up.
+
+    Only 429s used to be retried, so ONE dropped connection ended whatever it
+    hit — in a tracked session a 25-minute, 62-step delegation (3.9M input
+    tokens) died with "Connection error." and was restarted from scratch."""
+    if is_rate_limit_error(exception):
+        return True
+    if type(exception).__name__ in ("APIConnectionError", "APITimeoutError"):
+        return True
+    status = getattr(exception, "status_code", None)
+    return isinstance(status, int) and status >= 500
+
+
+def retry_wait_for(exception: BaseException) -> float | None:
+    """Backoff start for one failed provider call; ``None`` = the caller's
+    default exponential curve (rate limits)."""
+    return None if is_rate_limit_error(exception) else TRANSIENT_RETRY_WAIT
+
+
 def get_tool_call_from_text(text: str, tool_name_key: str, tool_arguments_key: str) -> ChatMessageToolCall:
     tool_call_dictionary, _ = parse_json_blob(text)
     try:
@@ -535,7 +562,8 @@ class ApiModel(BaseModel):
             wait_seconds=RETRY_WAIT,
             exponential_base=RETRY_EXPONENTIAL_BASE,
             jitter=RETRY_JITTER,
-            retry_predicate=is_rate_limit_error,
+            retry_predicate=is_transient_provider_error,
+            wait_for=retry_wait_for,
             reraise=True,
             before_sleep_logger=(logger, logging.INFO),
             after_logger=(logger, logging.INFO),

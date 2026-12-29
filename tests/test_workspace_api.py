@@ -26,6 +26,25 @@ def test_health(client):
     assert "model" in body and "api_key_set" in body["model"]
 
 
+def test_new_workspace_agent_gets_builtin_tools_without_restart(client, tmp_path, monkeypatch):
+    """Builtin tools are per-workspace plugin rows. A workspace created at
+    runtime had none until the Plugins page was opened or the server
+    restarted — so its first agents silently built with the shell fallback
+    ONLY (tracked run: no write_file / python_exec at all, the model wrote
+    every file through `echo` and ran out of steps with nothing working)."""
+    monkeypatch.setenv("PYAGENT_API_KEY", "test-key")
+    root = tmp_path / "fresh"
+    ws = client.post("/api/workspaces", json={"name": "fresh", "root_path": str(root)}).json()
+    assert {"workspace_files", "python", "shell", "tasks"} <= {
+        p["name"] for p in client.app.state.plugin_service.store_rows(ws["workspace_id"])}
+
+    agent_row = client.post(f"/api/workspaces/{ws['workspace_id']}/agents", json={"name": "helper"}).json()
+    agent = client.app.state.agent_factory.get_agent(
+        agent_row, client.app.state.store.get_workspace(ws["workspace_id"]))
+    assert {"write_file", "read_file", "apply_patch", "python_exec", "todo_write", "shell"} <= set(
+        agent.tool_registry.tools)
+
+
 def test_workspace_session_agent_flow(client):
     # seeded on first boot
     workspaces = client.get("/api/workspaces").json()

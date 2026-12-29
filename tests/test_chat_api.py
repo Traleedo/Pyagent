@@ -61,6 +61,7 @@ def client(tmp_path, monkeypatch):
 
     def patched(agent_row, workspace_row, depth=0, session_id=None):
         agent = original_build(agent_row, workspace_row, depth)
+        agent.planning_interval = None  # scripted model: no planning calls
         agent.model = ScriptedModel([
             {"deltas": ["我来查一下。"], "tool": ("echo", {"text": "hi"})},
             {"deltas": ["查询完成，一切正常。"]},

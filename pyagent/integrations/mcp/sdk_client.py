@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import threading
+import time
 from contextlib import AsyncExitStack
 
 from .contract import (
@@ -136,15 +137,24 @@ class SdkStdioTransport(McpTransport):
         dump = getattr(value, "model_dump", None)
         return dump() if callable(dump) else value
 
+    @staticmethod
+    def _attr(value, camel: str, snake: str):
+        """SDK generations renamed wire fields: camelCase attributes in older
+        releases, snake_case in current ones. Try both."""
+        found = getattr(value, camel, None)
+        if found is None:
+            found = getattr(value, snake, None)
+        return found
+
     def _parse_server_info(self, result) -> McpServerInfo:
-        info = getattr(result, "serverInfo", None) or {}
+        info = self._attr(result, "serverInfo", "server_info") or {}
         if isinstance(info, dict):
-            name = info.get("name") or "unknown"
+            name = info.get("name") or info.get("Name") or "unknown"
             version = info.get("version") or ""
         else:
-            name = getattr(info, "name", None) or "unknown"
-            version = getattr(info, "version", None) or ""
-        protocol = getattr(result, "protocolVersion", None) or ""
+            name = self._attr(info, "name", "name") or "unknown"
+            version = self._attr(info, "version", "version") or ""
+        protocol = self._attr(result, "protocolVersion", "protocol_version") or ""
         return McpServerInfo(server_name=str(name), server_version=str(version), protocol_version=str(protocol))
 
     def _descriptor_from_sdk_tool(self, tool) -> McpToolDescriptor:
@@ -164,13 +174,42 @@ class SdkStdioTransport(McpTransport):
             return self._server_info
         loop = self._ensure_loop()
         self._open_task = asyncio.run_coroutine_threadsafe(self._open_session(), loop)
-        if not self._ready.wait(self.request_timeout):
-            raise McpTimeoutError(
-                f"MCP server '{self.command}' did not complete the initialize handshake within "
-                f"{self.request_timeout}s."
-            )
+        deadline = time.monotonic() + self.request_timeout
+        while not self._ready.wait(0.2):
+            if self._open_task.done():
+                # Server process died / refused the handshake (missing API key
+                # or bad args is the usual cause). Surface it immediately
+                # instead of burning the whole timeout on a dead pipe.
+                try:
+                    exc = self._open_task.exception()
+                except concurrent.futures.CancelledError:
+                    exc = None
+                raise McpConnectionError(
+                    f"MCP server '{self.command}' exited before completing the initialize "
+                    f"handshake (missing credentials or bad arguments are the usual causes)."
+                ) from exc
+            if time.monotonic() > deadline:
+                raise McpTimeoutError(
+                    f"MCP server '{self.command}' did not complete the initialize handshake within "
+                    f"{self.request_timeout}s."
+                )
         self._server_info = self._parse_server_info(self._init_result)
         return self._server_info
+
+    def _list_tools_page(self, cursor: str | None):
+        """Call the SDK's list_tools across generations: older versions take
+        ``cursor=`` directly, newer ones wrap it in ``params=PaginatedRequestParams``."""
+        if cursor is None:
+            try:
+                return self._session.list_tools()
+            except TypeError:
+                return self._session.list_tools(params=None)
+        try:
+            return self._session.list_tools(cursor=cursor)
+        except TypeError:
+            import mcp.types as sdk_types
+
+            return self._session.list_tools(params=sdk_types.PaginatedRequestParams(cursor=cursor))
 
     def list_tools(self) -> list[McpToolDescriptor]:
         if self._session is None:
@@ -179,7 +218,7 @@ class SdkStdioTransport(McpTransport):
         async def _list():
             tools, cursor = [], None
             while True:
-                result = await self._session.list_tools(cursor=cursor)
+                result = await self._list_tools_page(cursor)
                 tools.extend(getattr(result, "tools", None) or [])
                 cursor = getattr(result, "nextCursor", None)
                 if not cursor:
