@@ -27,11 +27,11 @@ from pyagent.state import CheckpointStore  # noqa: E402
 
 try:
     # Installed-package entry point (`pyagent` console script).
-    from .agent import build_coding_agent, default_condenser  # noqa: E402
+    from .agent import build_coding_agent, default_condenser, embedder_from_env  # noqa: E402
 except ImportError:
     # Direct script run (`python applications/coding_agent/cli.py`): this
     # file's own directory is on sys.path, the sibling module is importable.
-    from agent import build_coding_agent, default_condenser  # noqa: E402
+    from agent import build_coding_agent, default_condenser, embedder_from_env  # noqa: E402
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -70,8 +70,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     memory_store = None
+    embedder = embedder_from_env()
     if not args.no_memory:
-        memory_store = MemoryStore(MemoryStore.default_path(workspace))
+        memory_store = MemoryStore(MemoryStore.default_path(workspace), embedder=embedder)
         memory_store.set_up()
         if args.list_memory:
             entries = memory_store.list(scope="project")
@@ -99,7 +100,7 @@ def main(argv: list[str] | None = None) -> int:
         model,
         checkpoint_store=store,
         memory_store=memory_store,
-        condenser=None if args.no_mask else default_condenser(),
+        condenser=None if args.no_mask else default_condenser(embedder, model=model),
         max_steps=args.max_steps,
         allow_shell=not args.no_shell,
         verbosity_level=0 if args.quiet else 1,

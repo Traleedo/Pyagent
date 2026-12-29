@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
-from pyagent.context import CondenserBase, MaskingCondenser
+from pyagent.context import CondenserBase, LLMSummarizingCondenser, MaskingCondenser
+from pyagent.context.retrieval import RetrievalCondenser
 from pyagent.context.tokens import content_text
 from pyagent.core.monitor import AgentLogger, LogLevel
 from pyagent.memory import MemoryStore, SCOPE_PROJECT, make_memory_tools
@@ -186,9 +188,27 @@ def build_coding_agent(
     )
 
 
-def default_condenser():
-    """Bounded context for coding sessions: mask old tool outputs."""
+def default_condenser(embedder=None, model=None):
+    """With an embedder + model: summarize-and-retrieve (summary keeps the
+    narrative, retrieval brings forgotten details back). Legacy masking
+    otherwise."""
+    if embedder is not None and model is not None:
+        return RetrievalCondenser(LLMSummarizingCondenser(model, max_size=24, keep_first=1), embedder)
     return MaskingCondenser(keep_recent=3)
+
+
+def embedder_from_env():
+    model_id = os.getenv("PYAGENT_EMBEDDING_MODEL_ID")
+    api_key = os.getenv("PYAGENT_EMBEDDING_API_KEY") or os.getenv("OPENAI_API_KEY")
+    if not model_id or not api_key:
+        return None
+    from pyagent.model import OpenAIEmbedder
+
+    return OpenAIEmbedder(
+        model_id,
+        api_base=os.getenv("PYAGENT_EMBEDDING_API_BASE"),
+        api_key=api_key,
+    )
 
 
 # ---------------------------------------------------------------------------

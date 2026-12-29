@@ -44,7 +44,7 @@ def _build_agent(workspace: Path, max_steps: int):
     from pyagent.model.models import OpenAIModel
     from pyagent.state import CheckpointStore
 
-    from .agent import build_coding_agent, default_condenser
+    from .agent import build_coding_agent, default_condenser, embedder_from_env
 
     api_key = os.environ.get("PYAGENT_API_KEY")
     if not api_key:
@@ -54,7 +54,8 @@ def _build_agent(workspace: Path, max_steps: int):
     db_path.parent.mkdir(parents=True, exist_ok=True)
     store = CheckpointStore(sqlite3.connect(str(db_path), check_same_thread=False))
     store.set_up()
-    memory_store = MemoryStore(MemoryStore.default_path(workspace))
+    embedder = embedder_from_env()
+    memory_store = MemoryStore(MemoryStore.default_path(workspace), embedder=embedder)
     memory_store.set_up()
     model = OpenAIModel(
         model_id=os.environ.get("PYAGENT_MODEL_ID", "deepseek-chat"),
@@ -66,7 +67,7 @@ def _build_agent(workspace: Path, max_steps: int):
         model,
         checkpoint_store=store,
         memory_store=memory_store,
-        condenser=default_condenser(),
+        condenser=default_condenser(embedder, model=model),
         max_steps=max_steps,
         allow_shell=False,  # service default: shell stays off unless explicitly enabled
     )
