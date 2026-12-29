@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.resources
+import json
 import re
 import textwrap
 import time
@@ -37,6 +38,8 @@ from ..memory.memory import (
     FinalAnswerStep,
     MemoryStep,
     PlanningStep,
+    ReflectionStep,
+    ReportStep,
     SystemPromptStep,
     TaskStep,
 )
@@ -53,6 +56,64 @@ if TYPE_CHECKING:
     import PIL
 
 YELLOW_HEX = "#FFD700"
+
+_REFLECTION_PROMPT = """You are reviewing your own work before continuing a task.
+
+Write ONE JSON object and nothing else:
+{"on_track": true, "issues": ["..."], "verify_needed": false, "verify_actions": [], "need_replan": false}
+
+- "issues": concrete problems visible in the recent steps (wrong results, repeated identical calls, dead ends).
+- "verify_actions": tool calls, using ONLY tools actually available to you, that would check an issue;
+  each item is {"tool": "...", "arguments": {...}, "why": "..."}. Empty list if nothing needs checking.
+- "need_replan": true only if the current approach is failing and the plan must be rebuilt."""
+
+_REPORT_PROMPT = """Write a short progress update for the human operator.
+1-3 sentences: what has been done so far, what happens next, anything they should know.
+Plain text only, based on the work so far — no speculation."""
+
+
+@dataclass
+class StepPolicy:
+    """Decides what kind of step to run next: action / plan / reflect / report.
+
+    L1 rules only — deterministic triggers over run-state, zero extra model
+    calls. ``planning_interval`` is read from the agent at decision time (it
+    stays a mutable agent attribute so hosts can suppress planning mid-run);
+    it now acts as a CAP on the gap between plans, not a fixed metronome.
+    Reflection and reporting are opt-in so existing behavior is unchanged.
+    """
+
+    reflect: bool = False
+    reflect_on_errors: int = 2
+    reflect_at_remaining: tuple[float, ...] = (0.5, 0.2)
+    reflect_before_final: bool = True
+    max_reflections: int = 3
+    report_interval: int | None = None
+
+    def decide(self, ctx: dict) -> str:
+        forced = ctx["forced"]
+        interval = ctx["planning_interval"]
+        if forced == "plan" and interval is not None:
+            return "plan"
+        if self.reflect and forced == "reflect" and ctx["reflections_used"] < self.max_reflections:
+            return "reflect"
+        if interval is not None and (not ctx["planned"] or ctx["steps_since_plan"] >= interval):
+            return "plan"
+        if self.reflect and ctx["reflections_used"] < self.max_reflections:
+            if (
+                ctx["consecutive_errors"] >= self.reflect_on_errors
+                or ctx["duplicate_call"]
+                or ctx["milestone"] is not None
+            ):
+                return "reflect"
+        if (
+            self.report_interval is not None
+            and ctx["has_reporter"]
+            and ctx["step_number"] > 1
+            and ctx["steps_since_report"] >= self.report_interval
+        ):
+            return "report"
+        return "action"
 
 #: Function-name grammar every OpenAI-compatible provider enforces on tools.
 #: A managed agent's ``name`` is sent as a tool name, so it has to match.
@@ -144,6 +205,8 @@ class MultiStepAgent(ABC):
         managed_agents: list | None = None,
         step_callbacks: list[Callable] | dict[Type[MemoryStep], Callable | list[Callable]] | None = None,
         planning_interval: int | None = None,
+        step_policy: StepPolicy | None = None,
+        reporter: Callable[[str], None] | None = None,
         name: str | None = None,
         description: str | None = None,
         provide_run_summary: bool = False,
@@ -178,6 +241,8 @@ class MultiStepAgent(ABC):
         self.max_steps = max_steps
         self.step_number = 0
         self.planning_interval = planning_interval
+        self.policy = step_policy or StepPolicy()
+        self.reporter = reporter
         self.state: dict[str, Any] = {}
         self.name = self._validate_name(name)
         self.description = description
@@ -322,6 +387,8 @@ class MultiStepAgent(ABC):
         # totals include planning tokens, consistent with RunResult.token_usage
         self.step_callbacks.register(ActionStep, self.monitor.update_metrics)
         self.step_callbacks.register(PlanningStep, self.monitor.update_metrics)
+        self.step_callbacks.register(ReflectionStep, self.monitor.update_metrics)
+        self.step_callbacks.register(ReportStep, self.monitor.update_metrics)
 
     @abstractmethod
     def initialize_system_prompt(self) -> str:
@@ -577,9 +644,23 @@ class MultiStepAgent(ABC):
 
     def _run_stream(
         self, task: str, max_steps: int, images: list["PIL.Image.Image"] | None = None
-    ) -> Generator[ActionStep | PlanningStep | FinalAnswerStep | ChatMessageStreamDelta]:
+    ) -> Generator[
+        ActionStep | PlanningStep | ReflectionStep | ReportStep | FinalAnswerStep | ChatMessageStreamDelta
+    ]:
         self.step_number = 1
         returned_final_answer = False
+        self._planned_this_run = False
+        self._steps_since_plan = 0
+        self._steps_since_report = 0
+        self._consecutive_errors = 0
+        self._reflections_used = 0
+        self._milestones_reflected = set()
+        self._pending_milestone = None
+        self._pre_final_reflect_done = False
+        self._force_reflection = False
+        self._force_plan = False
+        self._seen_calls = set()
+        self._last_duplicate_call = False
         while not returned_final_answer and self.step_number <= max_steps:
             if self.interrupt_switch:
                 # Checkpoint point ④: persist PAUSED before propagating, so a
@@ -587,10 +668,12 @@ class MultiStepAgent(ABC):
                 self._checkpoint_interrupted()
                 raise AgentError("Agent interrupted.", self.logger)
 
-            # Run a planning step if scheduled
-            if self.planning_interval is not None and (
-                self.step_number == 1 or (self.step_number - 1) % self.planning_interval == 0
-            ):
+            # Meta decision: what kind of round to run (plan / reflect / report /
+            # action). Meta steps do not consume the step budget — only action
+            # steps do, exactly as planning never did.
+            decision = self.policy.decide(self._policy_context(max_steps))
+
+            if decision == "plan":
                 planning_start_time = time.time()
                 planning_step = None
                 for element in self._generate_planning_step(
@@ -609,6 +692,36 @@ class MultiStepAgent(ABC):
                 if self.checkpoint_store is not None:
                     self._append_checkpoint_step(planning_step)
                     self._checkpoint_progress()
+                self._planned_this_run = True
+                self._steps_since_plan = 0
+
+            elif decision == "reflect":
+                reflection_step = self._generate_reflection_step(task, max_steps)
+                self._finalize_step(reflection_step)
+                self.memory.steps.append(reflection_step)
+                if self.checkpoint_store is not None:
+                    self._append_checkpoint_step(reflection_step)
+                    self._checkpoint_progress()
+                yield reflection_step
+                self._reflections_used += 1
+                self._consecutive_errors = 0
+                self._last_duplicate_call = False
+                self._force_reflection = False
+                if self._pending_milestone is not None:
+                    self._milestones_reflected.add(self._pending_milestone)
+                    self._pending_milestone = None
+                if isinstance(reflection_step.reflection, dict) and reflection_step.reflection.get("need_replan"):
+                    self._force_plan = True
+
+            elif decision == "report":
+                report_step = self._generate_report_step(task)
+                self._finalize_step(report_step)
+                self.memory.steps.append(report_step)
+                if self.checkpoint_store is not None:
+                    self._append_checkpoint_step(report_step)
+                    self._checkpoint_progress()
+                yield report_step
+                self._steps_since_report = 0
 
             # Start action step!
             action_step_start_time = time.time()
@@ -624,6 +737,24 @@ class MultiStepAgent(ABC):
                     yield output
 
                     if isinstance(output, ActionOutput) and output.is_final_answer:
+                        if (
+                            self.policy.reflect
+                            and self.policy.reflect_before_final
+                            and self.final_answer_checks
+                            and not self._pre_final_reflect_done
+                            and self._reflections_used < self.policy.max_reflections
+                        ):
+                            self._pre_final_reflect_done = True
+                            self._force_reflection = True
+                            draft = content_text(output.output).strip()
+                            action_step.observations = (
+                                (action_step.observations + "\n" if action_step.observations else "")
+                                + "Final answer withheld: your draft was:\n"
+                                + draft[:2000]
+                                + "\nReflect on it now — verify the key claims with tools if needed — "
+                                "then give your final answer again."
+                            )
+                            continue
                         final_answer = output.output
                         self.logger.log(
                             Text(f"Final answer: {final_answer}", style=f"bold {YELLOW_HEX}"),
@@ -658,6 +789,22 @@ class MultiStepAgent(ABC):
                     self._append_checkpoint_step(action_step)
                     self._checkpoint_progress()
                 yield action_step
+                if action_step.error is not None:
+                    self._consecutive_errors += 1
+                else:
+                    self._consecutive_errors = 0
+                duplicate = False
+                for tc in action_step.tool_calls or []:
+                    signature = (
+                        tc.name,
+                        json.dumps(parse_json_if_needed(tc.arguments), sort_keys=True, default=str),
+                    )
+                    if signature in self._seen_calls:
+                        duplicate = True
+                    self._seen_calls.add(signature)
+                self._last_duplicate_call = duplicate
+                self._steps_since_plan += 1
+                self._steps_since_report += 1
                 self.step_number += 1
 
         if not returned_final_answer:
@@ -666,6 +813,81 @@ class MultiStepAgent(ABC):
         final_answer_step = FinalAnswerStep(final_answer)
         self._finalize_step(final_answer_step)
         yield final_answer_step
+
+    def _policy_context(self, max_steps: int) -> dict:
+        remaining = (max_steps - self.step_number + 1) / max_steps
+        milestone = next(
+            (
+                f
+                for f in self.policy.reflect_at_remaining
+                if remaining <= f and f not in self._milestones_reflected
+            ),
+            None,
+        )
+        self._pending_milestone = milestone
+        return {
+            "planning_interval": self.planning_interval,
+            "planned": self._planned_this_run,
+            "steps_since_plan": self._steps_since_plan,
+            "steps_since_report": self._steps_since_report,
+            "consecutive_errors": self._consecutive_errors,
+            "duplicate_call": self._last_duplicate_call,
+            "milestone": milestone,
+            "reflections_used": self._reflections_used,
+            "forced": "reflect" if self._force_reflection else "plan" if self._force_plan else None,
+            "has_reporter": self.reporter is not None,
+            "step_number": self.step_number,
+        }
+
+    def _generate_reflection_step(self, task: str, max_steps: int) -> ReflectionStep:
+        start_time = time.time()
+        input_messages = [
+            ChatMessage(role=MessageRole.SYSTEM, content=[{"type": "text", "text": _REFLECTION_PROMPT}]),
+            *self.write_memory_to_messages(summary_mode=True),
+            ChatMessage(
+                role=MessageRole.USER,
+                content=[{"type": "text", "text": (
+                    f"Task:\n{task}\n\nRemaining steps: {max_steps - self.step_number + 1} of {max_steps}. "
+                    "Review the history above — especially the latest steps — and reply with the JSON object only."
+                )}],
+            ),
+        ]
+        response = self.model.generate(input_messages)
+        raw = content_text(response.content or "").strip()
+        reflection: dict | str = raw
+        try:
+            start, end = raw.find("{"), raw.rfind("}")
+            if start != -1 and end > start:
+                reflection = json.loads(raw[start : end + 1])
+        except Exception:
+            reflection = raw
+        return ReflectionStep(
+            model_input_messages=input_messages,
+            model_output_message=ChatMessage(role=MessageRole.ASSISTANT, content=raw),
+            reflection=reflection,
+            timing=Timing(start_time=start_time, end_time=time.time()),
+            token_usage=response.token_usage,
+        )
+
+    def _generate_report_step(self, task: str) -> ReportStep:
+        start_time = time.time()
+        input_messages = [
+            ChatMessage(role=MessageRole.SYSTEM, content=[{"type": "text", "text": _REPORT_PROMPT}]),
+            *self.write_memory_to_messages(summary_mode=True),
+            ChatMessage(role=MessageRole.USER, content=[{"type": "text", "text": f"Task:\n{task}"}]),
+        ]
+        response = self.model.generate(input_messages)
+        report = content_text(response.content or "").strip()
+        if self.reporter is not None:
+            try:
+                self.reporter(report)
+            except Exception as e:
+                self.logger.log(f"reporter failed: {e}", level=LogLevel.DEBUG)
+        return ReportStep(
+            report=report,
+            timing=Timing(start_time=start_time, end_time=time.time()),
+            token_usage=response.token_usage,
+        )
 
     def _substitute_state_variables(self, arguments: Any) -> Any:
         """Replace argument values that reference state variables with their values."""

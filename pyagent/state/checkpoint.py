@@ -457,12 +457,22 @@ def _rehydrate_step(step_type: str, payload: dict):
     import dataclasses as dc
 
     from ..core.monitor import Timing
-    from ..memory.memory import ActionStep, FinalAnswerStep, PlanningStep, SystemPromptStep, TaskStep
+    from ..memory.memory import (
+        ActionStep,
+        FinalAnswerStep,
+        PlanningStep,
+        ReflectionStep,
+        ReportStep,
+        SystemPromptStep,
+        TaskStep,
+    )
 
     registry: dict[str, type] = {
         "TaskStep": TaskStep,
         "ActionStep": ActionStep,
         "PlanningStep": PlanningStep,
+        "ReflectionStep": ReflectionStep,
+        "ReportStep": ReportStep,
         "FinalAnswerStep": FinalAnswerStep,
         "SystemPromptStep": SystemPromptStep,
     }
@@ -493,6 +503,14 @@ def _rehydrate_step(step_type: str, payload: dict):
         data.pop("observations_images", None)  # bytes do not decode back to PIL: lossy
 
     if step_type == "PlanningStep":
+        if data.get("model_output_message") is not None:
+            data["model_output_message"] = _rehydrate_chat_message(data["model_output_message"])
+        if data.get("model_input_messages") is not None:
+            data["model_input_messages"] = [
+                _rehydrate_chat_message(m) for m in data["model_input_messages"]
+            ]
+
+    if step_type == "ReflectionStep":
         if data.get("model_output_message") is not None:
             data["model_output_message"] = _rehydrate_chat_message(data["model_output_message"])
         if data.get("model_input_messages") is not None:
