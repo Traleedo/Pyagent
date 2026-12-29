@@ -8,9 +8,10 @@ chat execution and workflow execution live in their services (Phase 3/5/6).
 from __future__ import annotations
 
 import os
+import string
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from .. import config
@@ -133,7 +134,11 @@ def create_workspace(body: WorkspaceIn, request: Request):
     if not root.is_absolute():
         raise HTTPException(422, "root_path must be absolute")
     root.mkdir(parents=True, exist_ok=True)
-    return request.app.state.store.create_workspace(body.name, str(root.resolve()))
+    row = request.app.state.store.create_workspace(body.name, str(root.resolve()))
+    # builtin tools are per-workspace rows: seed now so the first agent built
+    # here is not a shell-only agent (see PluginService.master_registry)
+    request.app.state.plugin_service.ensure_seeded(row["workspace_id"])
+    return row
 
 
 @router.get("/workspaces/{workspace_id}")
@@ -167,10 +172,58 @@ def delete_workspace(workspace_id: str, request: Request):
 
 
 # ---------------------------------------------------------------------------
+# local filesystem browse (workspace folder picker; single-user local tool)
+# ---------------------------------------------------------------------------
+
+@router.get("/fs/browse")
+def browse_fs(path: str | None = Query(default=None)):
+    """List local directories for the folder picker.
+
+    ``path`` empty/absent → filesystem roots (drives on Windows + user home);
+    otherwise → the subdirectories of that directory. Directories only, so
+    this stays a navigation aid rather than a file listing API."""
+    if not path or not path.strip():
+        entries = []
+        home = Path.home()
+        entries.append({"name": str(home), "path": str(home), "dir": True})
+        if os.name == "nt":
+            for letter in string.ascii_uppercase:
+                drive = f"{letter}:\\"
+                if os.path.exists(drive):
+                    entries.append({"name": drive, "path": drive, "dir": True})
+        else:
+            entries.append({"name": "/", "path": "/", "dir": True})
+        return {"path": "", "parent": None, "entries": entries}
+
+    target = Path(os.path.abspath(os.path.expanduser(path.strip())))
+    if not target.exists():
+        raise HTTPException(404, f"路径不存在: {target}")
+    if not target.is_dir():
+        raise HTTPException(422, f"不是文件夹: {target}")
+    parent = str(target.parent) if target.parent != target else None
+    entries = []
+    try:
+        children = sorted(target.iterdir(), key=lambda p: p.name.lower())
+    except PermissionError:
+        children = []  # unreadable (system dirs): show it, but empty
+    for child in children:
+        try:
+            if child.is_dir():
+                entries.append({"name": child.name, "path": str(child), "dir": True})
+        except OSError:
+            continue
+    return {"path": str(target), "parent": parent, "entries": entries}
+
+
+# ---------------------------------------------------------------------------
 # agents
 # ---------------------------------------------------------------------------
 
 class AgentIn(BaseModel):
+    """Product-grade by default (M10.2): a new agent arrives with the full
+    capability set — all useful tool families, subagent delegation and a
+    planning cadence — exactly what the presets curate, with memory as the
+    only opt-in (cross-session state should be a conscious choice)."""
     name: str = Field(min_length=1, max_length=80)
     description: str = ""
     instructions: str = ""
@@ -178,10 +231,48 @@ class AgentIn(BaseModel):
     max_steps: int = Field(default=40, ge=1, le=200)
     tool_names: list[str] = Field(default_factory=list)
     worker_ids: list[str] = Field(default_factory=list)
-    enable_file_tools: bool = False
+    enable_file_tools: bool = True
     enable_shell: bool = True
     enable_memory: bool = False
+    enable_python: bool = True
+    enable_web: bool = True
+    enable_tasks: bool = True
+    enable_subagents: bool = True
+    planning_interval: int = Field(default=4, ge=0, le=20)
     config: dict = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# preset role agents (M10)
+# ---------------------------------------------------------------------------
+
+@router.get("/agents/presets")
+def list_agent_presets():
+    """Catalog of production-shaped role presets (create via from-preset)."""
+    from ..services.agent_presets import list_presets
+
+    return list_presets()
+
+
+class FromPresetIn(BaseModel):
+    preset_id: str = Field(min_length=1)
+    name: str | None = Field(default=None, max_length=80)
+    model_id: str | None = None
+
+
+@router.post("/workspaces/{workspace_id}/agents/from-preset", status_code=201)
+def create_agent_from_preset(workspace_id: str, body: FromPresetIn, request: Request):
+    """Create an agent row from a preset (ordinary CRUD row — binding,
+    checkpoints and metrics behave exactly like a hand-configured agent)."""
+    from ..services.agent_presets import get_preset, preset_create_kwargs
+
+    if request.app.state.store.get_workspace(workspace_id) is None:
+        raise HTTPException(404, "workspace not found")
+    preset = get_preset(body.preset_id)
+    if preset is None:
+        raise HTTPException(404, f"preset not found: {body.preset_id}")
+    return request.app.state.store.create_agent(
+        workspace_id, **preset_create_kwargs(preset, name=body.name, model_id=body.model_id))
 
 
 @router.get("/workspaces/{workspace_id}/agents")

@@ -21,6 +21,36 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 DEFAULT_API_BASE = "https://api.deepseek.com"
 DEFAULT_MODEL_ID = "deepseek-chat"
+#: Estimated tokens of conversation history an agent may carry before its
+#: oldest tool observations are masked. Deliberately well under a 128k context
+#: window: the system prompt, tool schemas and the reply are added on top.
+DEFAULT_CONTEXT_TOKENS = 60_000
+
+
+def context_token_budget() -> int:
+    """History budget in estimated tokens (env ``PYAGENT_CONTEXT_TOKENS``)."""
+    raw = os.environ.get("PYAGENT_CONTEXT_TOKENS", "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_CONTEXT_TOKENS
+    except ValueError:
+        return DEFAULT_CONTEXT_TOKENS
+    return value if value > 0 else DEFAULT_CONTEXT_TOKENS
+
+
+#: Seconds one shell / python_exec call may run. 60 was too tight for real
+#: test suites — in a tracked session a coordinator's ``python -m pytest`` was
+#: killed at 60 s and both agents then spent steps working around the limit.
+EXECUTION_TIMEOUT_S = 300.0
+
+
+def execution_timeout() -> float:
+    """Per-call bound for shell / python_exec in seconds (env ``PYAGENT_TOOL_TIMEOUT``)."""
+    raw = os.environ.get("PYAGENT_TOOL_TIMEOUT", "").strip()
+    try:
+        value = float(raw) if raw else EXECUTION_TIMEOUT_S
+    except ValueError:
+        return EXECUTION_TIMEOUT_S
+    return value if value > 0 else EXECUTION_TIMEOUT_S
 
 
 def workspace_home() -> Path:
@@ -31,6 +61,15 @@ def workspace_home() -> Path:
 
 def metadata_db_path() -> Path:
     return workspace_home() / "workspace.db"
+
+
+def mcp_catalog_autoseed() -> bool:
+    """Boot-time seeding/reconnection of the verified MCP catalog (disabled
+    under tests — spawning a dozen child servers has no place in unit tests;
+    tests exercise seed_mcp_workspace directly)."""
+    return os.environ.get("PYAGENT_MCP_CATALOG_AUTOSEED", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
 
 
 def static_dir() -> Path:

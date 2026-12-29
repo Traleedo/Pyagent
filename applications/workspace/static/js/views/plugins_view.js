@@ -63,14 +63,20 @@ const STATUS_BADGE = {
 
 function pluginCard(plugin) {
   const [kindCls, kindLabel] = KIND_BADGE[plugin.kind] || ["", plugin.kind];
-  const [stCls, stLabel] = STATUS_BADGE[plugin.status] || ["", plugin.status];
   const isMcp = plugin.kind === "mcp";
+  // builtin plugins have no connection lifecycle — their availability IS the
+  // enabled flag. Showing the MCP-style "未连接" here read as "tools broken".
+  const [stCls, stLabel] = isMcp
+    ? (STATUS_BADGE[plugin.status] || ["", plugin.status])
+    : (plugin.enabled ? ["success", "已启用"] : ["", "已停用"]);
 
   const card = h("div", { class: "card", "data-plugin-id": plugin.plugin_id },
     h("div", { class: "card-title" },
       h("span", { html: icons.plugins }),
       h("span", {}, plugin.name),
       h("span", { class: kindCls }, kindLabel),
+      isMcp ? h("span", { class: "badge", title: "传输方式" },
+        (plugin.config?.transport || "stdio") === "sdk" ? "SDK" : "stdio") : null,
       h("span", { class: "grow" }),
       h("span", { class: `badge ${stCls}` }, stLabel)),
     h("div", { class: "card-desc" }, plugin.description || "（无描述）"),
@@ -142,10 +148,22 @@ function mcpForm(plugin) {
   const cfg = (plugin && plugin.config) || {};
   const name = h("input", { class: "input", value: plugin ? plugin.name : "", placeholder: "如：filesystem" });
   const desc = h("input", { class: "input", value: plugin ? plugin.description : "", placeholder: "这个 MCP 服务器提供什么能力" });
+  const transport = h("select", { class: "select" },
+    h("option", { value: "stdio", selected: (cfg.transport || "stdio") === "stdio" || undefined }, "stdio（零依赖内置）"),
+    h("option", { value: "sdk", selected: cfg.transport === "sdk" || undefined }, "SDK（官方 mcp 包）"));
   const command = h("input", { class: "input", value: cfg.command || "", placeholder: "如：npx 或 python" });
   const args = h("input", { class: "input", value: (cfg.args || []).join(" "), placeholder: "空格分隔，如：-y @modelcontextprotocol/server-filesystem D:\\path" });
   const env = h("input", { class: "input", value: Object.entries(cfg.env || {}).map(([k, v]) => `${k}=${v}`).join(" "), placeholder: "KEY=VALUE 空格分隔（可选）" });
-  return { name, desc, command, args, env };
+  return { name, desc, transport, command, args, env };
+}
+
+function transportConfig(f) {
+  return {
+    transport: f.transport.value,
+    command: f.command.value.trim(),
+    args: f.args.value.trim() ? f.args.value.trim().split(/\s+/) : [],
+    env: parseEnv(f.env.value),
+  };
 }
 
 function addMcpModal() {
@@ -155,6 +173,7 @@ function addMcpModal() {
     body: h("div", {},
       field("名称 *", f.name),
       field("描述", f.desc),
+      field("传输方式", f.transport, "SDK 需已安装官方 mcp 包（pip install mcp）；两种传输走同一契约"),
       field("启动命令 *", f.command, "stdio JSON-RPC；工具将以「名称_工具名」注册"),
       field("参数", f.args),
       field("环境变量", f.env)),
@@ -165,11 +184,7 @@ function addMcpModal() {
           try {
             const row = await api.post(`/api/workspaces/${store.state.workspaceId}/plugins`, {
               kind: "mcp", name: f.name.value.trim(), description: f.desc.value,
-              config: {
-                command: f.command.value.trim(),
-                args: f.args.value.trim() ? f.args.value.trim().split(/\s+/) : [],
-                env: parseEnv(f.env.value),
-              },
+              config: transportConfig(f),
             });
             m.close();
             await refresh(document.getElementById("plugins-wrap"));
@@ -188,6 +203,7 @@ function editMcpModal(plugin) {
     body: h("div", {},
       field("名称", f.name),
       field("描述", f.desc),
+      field("传输方式", f.transport, "SDK 需已安装官方 mcp 包（pip install mcp）"),
       field("启动命令", f.command),
       field("参数", f.args),
       field("环境变量", f.env),
@@ -200,11 +216,7 @@ function editMcpModal(plugin) {
           try {
             await api.patch(`/api/plugins/${plugin.plugin_id}`, {
               name: f.name.value.trim(), description: f.desc.value,
-              config: {
-                command: f.command.value.trim(),
-                args: f.args.value.trim() ? f.args.value.trim().split(/\s+/) : [],
-                env: parseEnv(f.env.value),
-              },
+              config: transportConfig(f),
             });
             m.close();
             await refresh(document.getElementById("plugins-wrap"));

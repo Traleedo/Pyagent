@@ -30,17 +30,32 @@ BUILTIN_PLUGINS = [
     {
         "kind": "builtin",
         "name": "workspace_files",
-        "description": "工作区文件工具：read_file / write_file / edit_file / list_dir / glob / grep（沙箱限定于工作空间根目录）",
+        "description": "工作区文件工具：read_file / write_file / edit_file / list_dir / glob / grep / apply_patch（沙箱限定于工作空间根目录）",
     },
     {
         "kind": "builtin",
         "name": "shell",
-        "description": "Shell 执行：工作区内命令执行；危险命令（rm -rf、curl|sh 等）默认拒绝（fail-closed 审批网关）",
+        "description": "Shell 执行：工作区内命令执行；危险命令触发审批门（超时默认拒绝）",
     },
     {
         "kind": "builtin",
         "name": "memory",
         "description": "长期记忆：memory_add / memory_search / memory_forget（MemoryStore，跨会话持久）",
+    },
+    {
+        "kind": "builtin",
+        "name": "python",
+        "description": "Python 执行：python_exec（隔离解释器，工作区 cwd，超时+输出截断）；危险代码触发审批门",
+    },
+    {
+        "kind": "builtin",
+        "name": "web",
+        "description": "Web 工具：web_fetch（网页转正文）/ web_search（Tavily/Brave 可配 key，无 key 降级 DuckDuckGo）",
+    },
+    {
+        "kind": "builtin",
+        "name": "tasks",
+        "description": "任务清单：todo_write / todo_read（会话级持久，聊天页右栏可视化）",
     },
 ]
 
@@ -64,6 +79,12 @@ class PluginService:
 
     def on_change(self, listener: Callable[[str], None]) -> None:
         self._listeners.append(listener)
+
+    def is_live(self, plugin_id: str) -> bool:
+        """True when the MCP transport for this plugin is open in THIS process
+        (rows persist across restarts; transports don't)."""
+        with self._lock:
+            return plugin_id in self._mcp_registries
 
     def _notify(self, workspace_id: str) -> None:
         for listener in list(self._listeners):
@@ -95,6 +116,15 @@ class PluginService:
 
     def master_registry(self, workspace_id: str, workspace_root: str | None = None) -> ToolRegistry:
         """Union registry of every ENABLED plugin's tools (rebuilt on demand)."""
+        # The builtin rows are per workspace, and a workspace created at runtime
+        # has none until something seeds them. Nothing did until the Plugins
+        # page was opened or the server restarted — so the first agents built
+        # there silently ran with the shell fallback ONLY (no file / python /
+        # todo / web tools) and the model resorted to writing files through
+        # `echo`. This registry is the single place tools come from: enforce
+        # the invariant here.
+        if self.store is not None:
+            self.ensure_seeded(workspace_id)
         with self._lock:
             registry = ToolRegistry()
             root = Path(workspace_root) if workspace_root else None
@@ -107,6 +137,12 @@ class PluginService:
                     registry.register_tools(self._builtin_shell_tools(root))
                 if (p := plugins.get("memory")) and p["enabled"]:
                     registry.register_tools(make_memory_tools(self._memory_store(root)))
+                if (p := plugins.get("python")) and p["enabled"]:
+                    registry.register_tools(self._builtin_python_tools(root))
+                if (p := plugins.get("web")) and p["enabled"]:
+                    registry.register_tools(self._builtin_web_tools(root))
+                if (p := plugins.get("tasks")) and p["enabled"]:
+                    registry.register_tools(self._builtin_task_tools(root))
 
             for plugin in self.store_rows(workspace_id):
                 if plugin["kind"] == "mcp" and plugin["enabled"]:
@@ -115,26 +151,73 @@ class PluginService:
                         registry.register_tools(list(live.tools.values()))
             return registry
 
+    @staticmethod
+    def _make_transport(transport_kind: str, config: dict):
+        """stdio（零依赖自研 JSON-RPC）或 sdk（官方 mcp 包）。Both sit behind
+        the same McpTransport contract, so downstream never cares."""
+        common = dict(
+            command=config.get("command"),
+            args=list(config.get("args") or []),
+            env=config.get("env") or None,
+            cwd=config.get("cwd") or None,
+        )
+        if transport_kind == "stdio":
+            return StdioMcpTransport(**common)
+        if transport_kind == "sdk":
+            try:
+                from pyagent.integrations.mcp.sdk_client import SdkStdioTransport
+            except Exception as e:  # missing optional dependency
+                raise PluginError(
+                    "SDK 传输需要官方 mcp 包：pip install pyagent[mcp]（或 pip install mcp>=1.0）"
+                ) from e
+            return SdkStdioTransport(**common)
+        raise PluginError(f"未知传输方式：{transport_kind!r}（支持 stdio | sdk）")
+
     # ------------------------------------------------------------------
     # builtin tool factories (real framework tools, bound to the root)
     # ------------------------------------------------------------------
 
     def _builtin_file_tools(self, root: Path) -> list:
         from pyagent.tool import (
-            EditFileTool, GlobTool, GrepTool, ListDirTool, ReadFileTool,
-            WorkspaceSandbox, WriteFileTool,
+            ApplyPatchTool, EditFileTool, GlobTool, GrepTool, ListDirTool,
+            ReadFileTool, WorkspaceSandbox, WriteFileTool,
         )
 
         sandbox = WorkspaceSandbox(root)
         return [
             ReadFileTool(sandbox), WriteFileTool(sandbox), ListDirTool(sandbox),
             GlobTool(sandbox), GrepTool(sandbox), EditFileTool(sandbox),
+            ApplyPatchTool(sandbox),
         ]
 
     def _builtin_shell_tools(self, root: Path) -> list:
         from pyagent.tool import ShellTool, WorkspaceSandbox
 
-        return [ShellTool(WorkspaceSandbox(root), timeout=60.0)]
+        from ..config import execution_timeout
+
+        return [ShellTool(WorkspaceSandbox(root), timeout=execution_timeout())]
+
+    def _builtin_python_tools(self, root: Path) -> list:
+        from pyagent.tool import PythonExecTool, WorkspaceSandbox
+
+        from ..config import execution_timeout
+
+        return [PythonExecTool(WorkspaceSandbox(root), timeout=execution_timeout())]
+
+    def _builtin_web_tools(self, root: Path) -> list:
+        from pyagent.tool import WebFetchTool, WebSearchTool, WorkspaceSandbox
+
+        sandbox = WorkspaceSandbox(root)
+        return [WebFetchTool(sandbox), WebSearchTool(sandbox)]
+
+    def _builtin_task_tools(self, root: Path) -> list:
+        """Session task list. The store scope is patched per chat session by
+        the agent factory (todo_write/todo_read bound to one scope); this
+        default instance serves the workspace-wide catalog."""
+        from pyagent.tool import TodoReadTool, TodoStore, TodoWriteTool
+
+        store = TodoStore(root, scope="default")
+        return [TodoWriteTool(store), TodoReadTool(store)]
 
     def _memory_store(self, root: Path) -> MemoryStore:
         key = str(root)
@@ -183,6 +266,12 @@ class PluginService:
                 return [t.name for t in self._builtin_shell_tools(root)]
             if plugin["name"] == "memory":
                 return [t.name for t in make_memory_tools(self._memory_store(root))]
+            if plugin["name"] == "python":
+                return [t.name for t in self._builtin_python_tools(root)]
+            if plugin["name"] == "web":
+                return [t.name for t in self._builtin_web_tools(root)]
+            if plugin["name"] == "tasks":
+                return [t.name for t in self._builtin_task_tools(root)]
             return []
         live = self._mcp_registries.get(plugin["plugin_id"])
         return list(live.tools.keys()) if live is not None else []
@@ -202,13 +291,13 @@ class PluginService:
         if not command:
             raise PluginError("MCP 配置缺少 command")
 
+        transport_kind = (config.get("transport") or "stdio").lower()
         self.store.update_plugin(plugin_id, status="connecting", error_text=None)
-        transport = StdioMcpTransport(
-            command=command,
-            args=list(config.get("args") or []),
-            env=config.get("env") or None,
-            cwd=config.get("cwd") or None,
-        )
+        try:
+            transport = self._make_transport(transport_kind, config)
+        except PluginError:
+            self.store.update_plugin(plugin_id, status="error", error_text="unsupported transport")
+            raise
         registry = ToolRegistry()
         try:
             tools = register_mcp_server(registry, transport, name_prefix=plugin["name"] + "_")

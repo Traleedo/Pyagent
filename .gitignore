@@ -69,3 +69,8 @@ _m5_demo/
 
 # workspace workbench runtime metadata
 .workspace/
+
+# local scratch & agent tooling
+/hello.py
+/mcp_probe/
+.zcode/

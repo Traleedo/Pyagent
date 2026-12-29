@@ -71,8 +71,11 @@ _RESULT_PREVIEW = 2000
 
 #: Capability-checkbox → builtin plugin tool names (kept in sync with
 #: agent_factory's map; shared semantics, duplicated to avoid an import cycle).
-_FILE_TOOL_NAMES = {"read_file", "write_file", "edit_file", "list_dir", "glob", "grep"}
+_FILE_TOOL_NAMES = {"read_file", "write_file", "edit_file", "list_dir", "glob", "grep", "apply_patch"}
 _MEMORY_TOOL_NAMES = {"memory_add", "memory_search", "memory_forget"}
+_PYTHON_TOOL_NAMES = {"python_exec"}
+_WEB_TOOL_NAMES = {"web_fetch", "web_search"}
+_TASK_TOOL_NAMES = {"todo_write", "todo_read"}
 
 
 def _effective_tool_names(agent_row: dict) -> set[str]:
@@ -81,6 +84,12 @@ def _effective_tool_names(agent_row: dict) -> set[str]:
         wanted |= _FILE_TOOL_NAMES
     if agent_row.get("enable_memory"):
         wanted |= _MEMORY_TOOL_NAMES
+    if agent_row.get("enable_python"):
+        wanted |= _PYTHON_TOOL_NAMES
+    if agent_row.get("enable_web"):
+        wanted |= _WEB_TOOL_NAMES
+    if agent_row.get("enable_tasks"):
+        wanted |= _TASK_TOOL_NAMES
     return wanted
 
 
@@ -91,6 +100,64 @@ def _classify_tool_status(error_text: str) -> str:
     if "timed out" in text or "timeout" in text:
         return "timeout"
     return "failed"
+
+
+def _tool_call_record(name: str, arguments, display_name: str | None = None) -> dict:
+    """Durable tool-call descriptor. A worker agent's display name rides along
+    so history replay shows the same label the live card did."""
+    record = {"name": name, "arguments": arguments or {}}
+    if display_name and display_name != name:
+        record["display_name"] = display_name
+    return record
+
+
+class _DelegationReporter:
+    """Factory of per-delegation sinks. ChatService installs one on every
+    worker / sub-agent a session's agent can delegate to; the DelegationRunner
+    asks it for a sink at the start of each delegated run."""
+
+    def __init__(self, service: "ChatService", session_id: str, workspace_id: str | None):
+        self.service = service
+        self.session_id = session_id
+        self.workspace_id = workspace_id
+
+    def for_agent(self, agent) -> "_DelegationSink":
+        # Fresh sink per delegation: a persistent worker is delegated to again
+        # and again, and each task keeps its own pending-call bookkeeping.
+        owner = getattr(agent, "display_name", None) or getattr(agent, "name", None) or "worker"
+        return _DelegationSink(self.service, self.session_id, self.workspace_id, owner=owner)
+
+
+class _DelegationSink:
+    """Forwards ONE delegated run's tool calls onto the parent's session
+    channel as nested rows + events, so a worker is visible while it works
+    instead of being a single "running" card for minutes."""
+
+    def __init__(self, service: "ChatService", session_id: str, workspace_id: str | None, owner: str):
+        self.service = service
+        self.session_id = session_id
+        self.owner = owner
+        self.state = _RunState(service.store, service.broker, session_id,
+                               run_id=uuid.uuid4().hex, workspace_id=workspace_id)
+        self.prefix = uuid.uuid4().hex[:6]  # ids must not collide with the parent's own calls
+
+    def __call__(self, element) -> None:
+        if isinstance(element, ToolCall):
+            call_id = f"{self.prefix}:{element.id}"
+            self.state.pending_calls[call_id] = {
+                "name": element.name, "arguments": element.arguments, "start": time.time(),
+            }
+            self.service._publish(self.session_id, Event(event=TOOL_STARTED, session_id=self.session_id, data={
+                "call_id": call_id, "tool_name": element.name, "arguments": element.arguments,
+                "owner": self.owner, "nested": True, "handoff": False,
+            }))
+        elif isinstance(element, ToolOutput):
+            call_id = f"{self.prefix}:{element.id}"
+            pending = self.state.pending_calls.pop(call_id, None)
+            if pending is None:
+                return
+            self.service._publish(self.session_id, self.service._record_tool_output(
+                self.session_id, self.state, call_id, pending, element, owner=self.owner))
 
 
 class RunConflictError(RuntimeError):
@@ -110,15 +177,17 @@ class RunHandle:
     started_at: float = field(default_factory=time.time)
     collector: object = None  # M9 StepTraceCollector (run span lifecycle)
     trace_id: str | None = None
+    trace_path: str | None = None  # JSONL file written during the run
 
 
 class ChatService:
     def __init__(self, store: WorkspaceStore, broker: EventBroker, agent_factory: AgentFactory,
-                 plugin_service=None):
+                 plugin_service=None, interaction_hub=None):
         self.store = store
         self.broker = broker
         self.agent_factory = agent_factory
         self.plugin_service = plugin_service
+        self.interaction_hub = interaction_hub
         self._lock = threading.Lock()
         self._runs: dict[str, RunHandle] = {}
 
@@ -182,6 +251,16 @@ class ChatService:
         handle = self._runs.get(session_id)
         if handle is None or not handle.thread.is_alive():
             return {"stopped": False, "reason": "no active run"}
+        # A run blocked on a pending approval/question card would otherwise
+        # wait out the full timeout — resolve everything negatively so the
+        # interrupt lands immediately (fail closed, same as the approver).
+        hub = self.interaction_hub
+        if hub is not None:
+            for req in hub.pending(session_id):
+                if req["kind"] == "approval":
+                    hub.respond(session_id, req["request_id"], approved=False)
+                else:
+                    hub.respond(session_id, req["request_id"], answer="")
         handle.agent.interrupt_switch = True
         return {"stopped": True, "run_id": handle.run_id}
 
@@ -190,6 +269,46 @@ class ChatService:
         if handle is not None and handle.thread.is_alive():
             return {"run_id": handle.run_id, "started_at": handle.started_at}
         return None
+
+    # ------------------------------------------------------------------
+    # lifecycle: restarts must never look like a run vanished mid-air
+    # ------------------------------------------------------------------
+
+    def pause_orphaned_runs(self) -> None:
+        """Startup sweep: runs left RUNNING by a previous process kill become
+        PAUSED — the honest state (interrupted, resumable) instead of a
+        crash-ambiguous row the UI reads as "still going"."""
+        for workspace in self.store.list_workspaces():
+            try:
+                cp = self.agent_factory.checkpoint_store(workspace["root_path"])
+            except Exception:
+                continue
+            try:
+                for run in cp.list_runs():
+                    if run.get("status") == "running" and run.get("run_id"):
+                        cp.conn.execute(
+                            "UPDATE runs SET status='paused' WHERE run_id=?",
+                            (run["run_id"],),
+                        )
+                        cp.conn.commit()
+            except Exception:
+                continue  # one broken workspace must not block the sweep
+
+    def shutdown_active_runs(self) -> None:
+        """Lifespan shutdown: give every LIVE run a PAUSED checkpoint before
+        the process exits, so a restart kills the thread but not the
+        resumability semantics."""
+        with self._lock:
+            handles = list(self._runs.values())
+        for handle in handles:
+            agent = handle.agent
+            try:
+                agent.interrupt_switch = True
+                if (getattr(agent, "checkpoint_store", None) is not None
+                        and getattr(agent, "current_run_id", None)):
+                    agent._checkpoint_interrupted()
+            except Exception:
+                pass  # best effort — the process is going down either way
 
     # ------------------------------------------------------------------
     # checkpoint runs: listing + resume (framework CheckpointStore, M9)
@@ -258,6 +377,7 @@ class ChatService:
             agent = self.agent_factory.get_agent(agent_row, workspace, session_id=session_id)
         except RuntimeError as e:
             raise ChatError(str(e)) from e
+        self._wire_delegations(session_id, session["workspace_id"], agent)
 
         runs = self._checkpoint_store(workspace).list_runs(session_id=session_id)
         target = next((r for r in runs if r["status"] in ("paused", "running")), None)
@@ -273,6 +393,7 @@ class ChatService:
                   target.get("task") or "", 0, False),
             kwargs={
                 "collector": handle.collector,
+                "trace_path": handle.trace_path,
                 "build_generator": (
                     lambda checkpoint_run_id=target["run_id"]:
                     agent.resume(checkpoint_run_id, stream=True)
@@ -313,7 +434,7 @@ class ChatService:
 
         workspace = self.store.get_workspace(session["workspace_id"])
         agent_row = self.store.get_agent(session["agent_id"])
-        agent_was_cached = self.agent_factory.has_cached(session["agent_id"])
+        agent_was_cached = self.agent_factory.has_cached(session["agent_id"], session_id)
         workspace_id = session["workspace_id"]
         try:
             # session_id keys a per-session instance AND is the framework
@@ -321,15 +442,19 @@ class ChatService:
             agent = self.agent_factory.get_agent(agent_row, workspace, session_id=session_id)
         except RuntimeError as e:  # missing API key etc.
             raise ChatError(str(e)) from e
+        self._wire_delegations(session_id, workspace_id, agent)
         # A freshly built instance has empty memory: replay durable history so
         # multi-turn context survives server restarts. Regenerate always
         # replays (its instance was just invalidated).
         need_replay = skip_user_row or not agent_was_cached
 
         if skip_user_row:
-            # regenerate: the original user row is kept; only find its seq.
+            # regenerate: the original user row is kept; find the LAST one's
+            # seq. (The first user row used to be taken, so in a multi-turn
+            # chat a regenerated 2nd turn replayed nothing before it and
+            # started from empty memory.)
             user_seq = next(
-                (r["seq"] for r in self.store.list_messages(session_id) if r["role"] == "user"), None
+                (r["seq"] for r in reversed(self.store.list_messages(session_id)) if r["role"] == "user"), None
             )
             if user_seq is None:
                 raise ChatError("用户消息缺失")
@@ -350,7 +475,7 @@ class ChatService:
             target=self._consume,
             args=(session_id, workspace_id, agent, run_id, text,
                   user_seq_value, need_replay),
-            kwargs={"collector": handle.collector},
+            kwargs={"collector": handle.collector, "trace_path": handle.trace_path},
             name=f"chat-{session_id[:8]}",
             daemon=True)
         with self._lock:
@@ -364,7 +489,11 @@ class ChatService:
 
     def _attach_tracing(self, handle: RunHandle, workspace: dict | None, task: str) -> None:
         """M9 tracing: one JSONL trace per run under <root>/.pyagent/traces/.
-        The collector's run span is closed in the consumer's finish path."""
+        The collector's run span is closed in the consumer's finish path. The
+        file is written under a chat-scoped temp id and renamed to the
+        FRAMEWORK run id when the run ends (see _consume/_align_trace_name) —
+        the runs list keys traces by the framework id, and a mismatch makes
+        every Trace button 404."""
         if workspace is None:
             return
         try:
@@ -374,8 +503,9 @@ class ChatService:
 
             traces_dir = Path(workspace["root_path"]) / ".pyagent" / "traces"
             handle.trace_id = handle.run_id[:16]
+            handle.trace_path = str(traces_dir / f"{handle.trace_id}.jsonl")
             handle.collector = attach_tracing(
-                handle.agent, JsonlTraceSink(traces_dir / f"{handle.trace_id}.jsonl"),
+                handle.agent, JsonlTraceSink(Path(handle.trace_path)),
                 trace_id=handle.trace_id, task=task,
             )
         except Exception:
@@ -387,14 +517,18 @@ class ChatService:
 
     def _consume(self, session_id: str, workspace_id: str, agent, run_id: str, task: str,
                  user_seq: int, replay_history: bool, collector=None,
-                 build_generator=None, resumed_from: str | None = None) -> None:
+                 build_generator=None, resumed_from: str | None = None,
+                 trace_path: str | None = None) -> None:
         state = _RunState(self.store, self.broker, session_id, run_id, workspace_id)
+        finished = False
 
         def finish(final_event: Event) -> None:
+            nonlocal finished
             self._publish(session_id, final_event)
             self._publish(session_id, Event(
                 event=STREAM_CLOSED, session_id=session_id,
                 data={"run_id": run_id, "closed_by": final_event.event}))
+            finished = True
 
         try:
             if replay_history:
@@ -417,6 +551,9 @@ class ChatService:
                 agent._checkpoint_terminal(terminal)
             if collector is not None:
                 collector.finish(status="ok")
+            # rename AFTER finish(): the sink holds the original path object,
+            # so the closing run-span must land before the file moves.
+            _rename_trace_to_run(agent, trace_path)
             finish(Event(event=RUN_COMPLETED, session_id=session_id, data={
                 "run_id": run_id,
                 "resumed_from": resumed_from,
@@ -428,27 +565,7 @@ class ChatService:
         except Exception as e:  # noqa: BLE001 — the loop must always terminate cleanly
             error_text = f"{type(e).__name__}: {e}"
             interrupted = bool(getattr(agent, "interrupt_switch", False)) or "interrupted" in str(e).lower()
-            if collector is not None:
-                collector.finish(status="error")
-            state.close_row(force_status="interrupted" if interrupted else "error",
-                            error_text=None if interrupted else error_text)
-            for call_id, pending in state.pending_calls.items():
-                status = "cancelled" if interrupted else "failed"
-                error_label = "已由用户取消" if interrupted else error_text
-                duration = round((time.time() - pending["start"]) * 1000, 1)
-                self.store.append_message(
-                    session_id, "tool", content=error_label[:_RESULT_PREVIEW],
-                    tool_calls=[{"name": pending["name"], "arguments": pending.get("arguments")}],
-                    tool_call_id=call_id, status=status, error_text=error_label,
-                    timing={"duration_ms": duration},
-                )
-                self._log_tool_call(state, pending["name"], "failed",
-                                    pending.get("arguments"), duration, error_label)
-                self._publish(session_id, Event(event=TOOL_FAILED, session_id=session_id, data={
-                    "call_id": call_id, "tool_name": pending["name"],
-                    "arguments": pending.get("arguments"),
-                    "error": error_label, "status": status,
-                }))
+            self._finalize_failed_run(session_id, agent, state, collector, trace_path, interrupted, error_text)
             if interrupted:
                 finish(Event(event=RUN_INTERRUPTED, session_id=session_id, data={
                     "run_id": run_id, "reason": str(e), "resumable": True,
@@ -458,10 +575,94 @@ class ChatService:
                     "run_id": run_id, "error": error_text,
                 }))
         finally:
+            if collector is not None:
+                try:
+                    from pyagent.observability.tracing import detach_tracing
+
+                    detach_tracing(agent, collector)  # the instance outlives this run
+                except Exception:
+                    pass
+            if not finished:
+                # The failure handler itself failed: the UI must still learn
+                # that the run is over, or it shows a run that no longer exists.
+                try:
+                    finish(Event(event=RUN_FAILED, session_id=session_id, data={
+                        "run_id": run_id, "error": "run ended unexpectedly (see server log)",
+                    }))
+                except Exception:
+                    pass
             with self._lock:
                 current = self._runs.get(session_id)
                 if current is not None and current.run_id == run_id:
                     self._runs.pop(session_id, None)
+
+    def _finalize_failed_run(self, session_id: str, agent, state: "_RunState", collector, trace_path,
+                             interrupted: bool, error_text: str) -> None:
+        """Everything a dying run owes, most important first, each step on its own.
+
+        One failing bookkeeping step (a locked sqlite row, a trace rename) used
+        to abort the rest: the checkpoint row stayed RUNNING and no terminal
+        event was published, so the runs panel showed "still going" for a run
+        that had died minutes ago (tracked session: an orphan ``running`` row
+        next to the run that replaced it)."""
+        steps = (
+            # the durable state: resumable PAUSED with the cause on the row
+            lambda: self._pause_failed_run(agent, "interrupted" if interrupted else error_text),
+            lambda: collector.finish(status="error") if collector is not None else None,
+            lambda: _rename_trace_to_run(agent, trace_path),
+            lambda: state.close_row(
+                force_status="interrupted" if interrupted else "error",
+                error_text=None if interrupted else error_text),
+            lambda: self._fail_pending_calls(session_id, state, interrupted, error_text),
+        )
+        for step in steps:
+            try:
+                step()
+            except Exception:
+                pass  # a bookkeeping failure must not stop the steps after it
+
+    def _fail_pending_calls(self, session_id: str, state: "_RunState", interrupted: bool, error_text: str) -> None:
+        """Close the tool cards that were still open when the run died."""
+        for call_id, pending in state.pending_calls.items():
+            status = "cancelled" if interrupted else "failed"
+            error_label = "已由用户取消" if interrupted else error_text
+            duration = round((time.time() - pending["start"]) * 1000, 1)
+            self.store.append_message(
+                session_id, "tool", content=error_label[:_RESULT_PREVIEW],
+                tool_calls=[_tool_call_record(pending["name"], pending.get("arguments"),
+                                              pending.get("display_name"))],
+                tool_call_id=call_id, status=status, error_text=error_label,
+                timing={"duration_ms": duration},
+            )
+            self._log_tool_call(state, pending["name"], "failed",
+                                pending.get("arguments"), duration, error_label)
+            self._publish(session_id, Event(event=TOOL_FAILED, session_id=session_id, data={
+                "call_id": call_id, "tool_name": pending["name"],
+                "display_name": pending.get("display_name"),
+                "arguments": pending.get("arguments"),
+                "error": error_label, "status": status,
+            }))
+
+    @staticmethod
+    def _pause_failed_run(agent, error_text: str) -> None:
+        """A run that stopped early — an exception killed it, or it was
+        interrupted before its own pause checkpoint landed — must not stay
+        RUNNING in the checkpoint store: nothing is running, yet the runs panel
+        kept reading "still going" until the next restart's orphan sweep turned
+        the row into PAUSED. Write that same honest state now — PAUSED with the
+        cause kept on the row, so the run stays resumable once the cause is
+        fixed (the framework resumes paused and crash-interrupted runs alike)."""
+        try:
+            if getattr(agent, "checkpoint_store", None) is None or getattr(agent, "current_run_id", None) is None:
+                return
+            from pyagent.state import RunStatus
+
+            existing = agent.checkpoint_store.get(agent.current_run_id)
+            if existing is None or existing.status is not RunStatus.RUNNING:
+                return  # already finalized by someone else
+            agent._checkpoint_terminal(RunStatus.PAUSED, error=error_text)
+        except Exception:
+            pass  # bookkeeping must never mask the run's own failure
 
     def _handle_element(self, session_id: str, agent, state: "_RunState", element) -> None:
         if isinstance(element, ChatMessageStreamDelta):
@@ -475,40 +676,32 @@ class ChatService:
         elif isinstance(element, ToolCall):
             state.close_row()  # a tool call always ends the current text segment
             is_handoff = element.name in getattr(agent, "managed_agents", {})
+            worker = agent.managed_agents.get(element.name) if is_handoff else None
+            # Worker agents are CALLED by an ASCII name (the provider's tool-name
+            # grammar) but NAMED in free text — the UI shows the latter.
+            display_name = getattr(worker, "display_name", None)
             state.pending_calls[element.id] = {
                 "name": element.name,
                 "arguments": element.arguments,
                 "start": time.time(),
                 "handoff": is_handoff,
+                "display_name": display_name,
             }
             self._publish(session_id, Event(
                 event=AGENT_HANDOFF if is_handoff else TOOL_STARTED,
                 session_id=session_id,
                 data={"call_id": element.id, "tool_name": element.name,
-                      "arguments": element.arguments, "handoff": is_handoff},
+                      "display_name": display_name, "arguments": element.arguments,
+                      "handoff": is_handoff},
             ))
         elif isinstance(element, ToolOutput):
             pending = state.pending_calls.pop(element.id, None)
-            duration_ms = round((time.time() - pending["start"]) * 1000, 1) if pending else None
-            name = pending["name"] if pending else getattr(element.tool_call, "name", "tool")
-            arguments = pending.get("arguments") if pending else {}
-            is_handoff = bool(pending and pending.get("handoff"))
-            observation = str(element.observation or element.output or "")
-            row = self.store.append_message(
-                session_id, "tool",
-                content=observation[:_RESULT_PREVIEW],
-                tool_calls=[{"name": name, "arguments": arguments}],
-                tool_call_id=element.id,
-                status="done",
-                timing={"duration_ms": duration_ms},
-            )
-            self._log_tool_call(state, name, "success", arguments, duration_ms)
-            self._publish(session_id, Event(
-                event=AGENT_HANDOFF_COMPLETED if is_handoff else TOOL_COMPLETED,
-                session_id=session_id,
-                data={"call_id": element.id, "tool_name": name,
-                      "duration_ms": duration_ms, "message_seq": row["seq"],
-                      "result_preview": observation[:500], "handoff": is_handoff},
+            if pending is None:
+                return
+            self._publish(session_id, self._record_tool_output(
+                session_id, state, element.id, pending, element,
+                display_name=pending.get("display_name"), is_handoff=bool(pending.get("handoff")),
+                delegation_run_id=self._delegation_run_id(agent, pending),
             ))
         elif isinstance(element, PlanningStep):
             state.close_row()  # planning stream text becomes its own row
@@ -529,7 +722,8 @@ class ChatService:
                     duration = round((time.time() - pending["start"]) * 1000, 1)
                     self.store.append_message(
                         session_id, "tool", content=error_text[:_RESULT_PREVIEW],
-                        tool_calls=[{"name": pending["name"], "arguments": pending.get("arguments")}],
+                        tool_calls=[_tool_call_record(pending["name"], pending.get("arguments"),
+                                                      pending.get("display_name"))],
                         tool_call_id=call_id, status="failed", error_text=error_text,
                         timing={"duration_ms": duration},
                     )
@@ -538,6 +732,7 @@ class ChatService:
                                         pending.get("arguments"), duration, error_text)
                     self._publish(session_id, Event(event=TOOL_FAILED, session_id=session_id, data={
                         "call_id": call_id, "tool_name": pending["name"],
+                        "display_name": pending.get("display_name"),
                         "arguments": pending.get("arguments"),
                         "error": error_text, "status": "failed",
                     }))
@@ -567,6 +762,82 @@ class ChatService:
             }))
 
     # ------------------------------------------------------------------
+    # tool results (shared by the run loop and by delegation reporters)
+    # ------------------------------------------------------------------
+
+    def _record_tool_output(self, session_id: str, state: "_RunState", call_id: str, pending: dict,
+                            element, *, display_name: str | None = None, is_handoff: bool = False,
+                            owner: str | None = None, delegation_run_id: str | None = None) -> Event:
+        """Durable row + the one event describing a finished tool call.
+
+        ``owner`` marks a call made by a delegated worker/sub-agent (rendered
+        nested under the delegation); ``delegation_run_id`` is the framework
+        run id of a finished delegation, whose trace file is keyed by it."""
+        duration_ms = round((time.time() - pending["start"]) * 1000, 1)
+        name = pending["name"]
+        arguments = pending.get("arguments") or {}
+        observation = str(element.observation or element.output or "")
+        # A call that failed inside a parallel batch reports here with its own
+        # error (the runtime keeps the failure scoped to its call id): durable
+        # row + event say "failed" for exactly that call.
+        failure = getattr(element, "error", None)
+        error_text = f"{type(failure).__name__}: {failure}" if failure is not None else None
+        record = _tool_call_record(name, arguments, display_name)
+        if owner:
+            record["owner"] = owner
+        if delegation_run_id:
+            record["delegation_run_id"] = delegation_run_id
+        row = self.store.append_message(
+            session_id, "tool",
+            content=observation[:_RESULT_PREVIEW],
+            tool_calls=[record],
+            tool_call_id=call_id,
+            status="failed" if failure is not None else "done",
+            error_text=error_text,
+            timing={"duration_ms": duration_ms},
+        )
+        self._log_tool_call(state, name, "success" if failure is None else _classify_tool_status(error_text),
+                            arguments, duration_ms, error_text)
+        common = {
+            "call_id": call_id, "tool_name": name, "display_name": display_name, "owner": owner,
+            "arguments": arguments, "duration_ms": duration_ms, "message_seq": row["seq"],
+            "handoff": is_handoff, "delegation_run_id": delegation_run_id,
+            "result_preview": observation[:500],
+        }
+        if failure is not None and not is_handoff:
+            return Event(event=TOOL_FAILED, session_id=session_id,
+                         data={**common, "error": error_text, "status": "failed"})
+        return Event(event=AGENT_HANDOFF_COMPLETED if is_handoff else TOOL_COMPLETED,
+                     session_id=session_id, data=common)
+
+    def _delegation_run_id(self, agent, pending: dict) -> str | None:
+        """Framework run id of the delegation this call just completed: a bound
+        worker keeps it on the instance, a ``task`` child hands it back through
+        the factory's link (the child itself is gone after the call)."""
+        name = pending["name"]
+        if pending.get("handoff"):
+            worker = getattr(agent, "managed_agents", {}).get(name)
+            return getattr(worker, "current_run_id", None)
+        if name == "task":
+            link = getattr(agent, "_task_link", None)
+            return link.get("last_run_id") if link else None
+        return None
+
+    def _wire_delegations(self, session_id: str, workspace_id: str | None, agent) -> None:
+        """Hand every delegation path of this session's agent a reporter, so
+        what a worker or sub-agent does is streamed onto the session channel
+        while it happens (see _DelegationReporter)."""
+        try:
+            reporter = _DelegationReporter(self, session_id, workspace_id)
+            for worker in getattr(agent, "managed_agents", {}).values():
+                worker._delegation_progress = reporter
+            link = getattr(agent, "_task_link", None)
+            if link is not None:
+                link["progress"] = reporter
+        except Exception:
+            pass  # progress reporting must never block a run
+
+    # ------------------------------------------------------------------
     # history replay (restart / regenerate): prior turns become
     # TaskStep + FinalAnswerStep pairs — condensed conversation context.
     # ------------------------------------------------------------------
@@ -574,34 +845,67 @@ class ChatService:
     def _replay_prior_turns(self, agent, session_id: str, before_seq: int) -> None:
         """Rebuild condensed conversation context from durable rows.
 
-        Rows before ``before_seq`` become TaskStep (user) / ActionStep with
-        ``model_output`` (assistant) pairs — the framework's FinalAnswerStep
-        has no ``to_messages`` (it is a transient step that never enters the
-        context view), so an ActionStep carrying the answer is the correct
-        renderable equivalent. The current task arrives via run() itself."""
+        Per prior turn: TaskStep (user) → one ActionStep carrying the turn's
+        TOOL ACTIONS as observations (truncated) → one ActionStep carrying the
+        assistant's answer. The actions were previously dropped, which made a
+        rebuilt agent forget WHAT it had already done (files written, commands
+        run) and re-derive its whole plan on follow-up questions. The current
+        task arrives via run() itself."""
         from pyagent.core.monitor import Timing
-        from pyagent.memory.memory import ActionStep
+        from pyagent.memory.memory import ActionStep, TaskStep
 
         rows = self.store.list_messages(session_id)
         agent.memory.reset()
         agent.monitor.reset()
         if agent._context_builder is not None:
             agent._context_builder.reset()
+
+        now = time.time()
         seq_number = 0
-        for row in rows:
-            if row["seq"] >= before_seq:
-                continue
-            if row["role"] == "user":
-                seq_number += 1
-                agent.memory.steps.append(TaskStep(task=row["content"] or ""))
-            elif row["role"] == "assistant" and (row["content"] or "").strip():
+        turn_task: str | None = None
+        turn_tools: list[str] = []
+        turn_answer = ""
+
+        def flush_turn() -> None:
+            nonlocal seq_number, turn_task, turn_tools, turn_answer
+            if turn_task is None:
+                return
+            seq_number += 1
+            agent.memory.steps.append(TaskStep(task=turn_task))
+            if turn_tools:
                 seq_number += 1
                 agent.memory.steps.append(ActionStep(
                     step_number=seq_number,
-                    timing=Timing(start_time=row["created_at"], end_time=row["created_at"]),
-                    model_output=row["content"],
+                    timing=Timing(start_time=now, end_time=now),
+                    observations="\n".join(turn_tools)[-1500:],
+                    model_output=None,  # None → to_messages renders no empty assistant turn
+                    is_final_answer=False,
+                ))
+            if turn_answer.strip():
+                seq_number += 1
+                agent.memory.steps.append(ActionStep(
+                    step_number=seq_number,
+                    timing=Timing(start_time=now, end_time=now),
+                    model_output=turn_answer,
                     is_final_answer=True,
                 ))
+            turn_task, turn_tools, turn_answer = None, [], ""
+
+        for row in rows:
+            if row["seq"] >= before_seq:
+                continue
+            role = row["role"]
+            if role == "user":
+                flush_turn()
+                turn_task = row["content"] or ""
+            elif role == "tool":
+                calls = row["tool_calls"] or []
+                name = (calls[0] or {}).get("name", "tool") if calls else "tool"
+                line = f"{name}: {(row['content'] or '').strip()[:160]}"
+                turn_tools = (turn_tools + [line])[-12:]  # keep the LAST 12 actions
+            elif role == "assistant" and (row["content"] or "").strip():
+                turn_answer = row["content"]
+        flush_turn()
 
     # ------------------------------------------------------------------
     # cross-cutting helpers
@@ -622,6 +926,25 @@ class ChatService:
 
     def _publish(self, session_id: str, event: Event) -> Event:
         return self.broker.publish(session_channel(session_id), event)
+
+
+def _rename_trace_to_run(agent, trace_path: str | None) -> None:
+    """The runs list (and the UI Trace button) key traces by the FRAMEWORK run
+    id, which only exists once run() checkpointed point ① — rename the
+    chat-scoped file to match, best effort."""
+    if not trace_path:
+        return
+    framework_id = getattr(agent, "current_run_id", None)
+    if not framework_id:
+        return
+    try:
+        from pathlib import Path
+
+        path = Path(trace_path)
+        if path.exists():
+            path.rename(path.with_name(f"{framework_id[:16]}.jsonl"))
+    except Exception:
+        pass
 
 
 class _RunState:

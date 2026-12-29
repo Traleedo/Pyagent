@@ -10,14 +10,21 @@
  *   planning_step                                   → plan note
  *   step_completed                                  → context panel stats
  *   run_completed / run_failed / execution_interrupted / stream_closed
+ *
+ * Stream lifecycle: the SSE stream attaches when a session view opens (with
+ * the server's current seq as since_seq, so nothing old is replayed and
+ * nothing new is missed) and survives page-level navigation via reconnect on
+ * error — entering a session mid-run resumes live updates from the durable
+ * streaming row. lastSeq is per-session state and resets on session switch.
  */
 
 import { api, sseConnect } from "../api.js";
 import { icons } from "../icons.js";
 import { renderMarkdown } from "../markdown.js";
 import { store } from "../store.js";
-import { clear, copyText, fmtDuration, fmtTime, fmtTokens, h, modal, toast, truncate } from "../ui.js";
+import { clear, fmtDuration, fmtTime, fmtTokens, h, modal, toast, truncate } from "../ui.js";
 import { toolCallCard } from "../components/tool_call_card.js";
+import { approvalCard, askUserCard } from "../components/interaction_cards.js";
 
 export const id = "chat";
 export const title = "Chat";
@@ -25,12 +32,16 @@ export const desc = "Agent 对话（真实 Runtime 流式）";
 
 let currentSessionId = null;
 let sse = null;               // {close()} handle
+let sseConnecting = false;
+let reconnectTimer = null;
 let runActive = false;
-let agentSelect = null;
 
 // the streaming bubble currently being appended to
-let bubble = null;            // {el, body, raw, timer}
+let bubble = null;            // {el, body, raw, timer, seq}
 let lastRunStats = null;      // {steps, tokens, duration_ms}
+let lastSeq = 0;              // per-session SSE high-water mark
+let liveCards = new Map();    // callId → card
+let interactionCards = new Map(); // request_id → interaction card (M10)
 
 /* ------------------------------------------------------------------ */
 /* render                                                             */
@@ -39,44 +50,59 @@ let lastRunStats = null;      // {steps, tokens, duration_ms}
 export function render(viewEl, ctx) {
   const newId = ctx.params[0] || null;
   if (newId !== currentSessionId) {
-    closeStream();
+    resetSessionState();
     currentSessionId = newId;
-    bubble = null;
-    runActive = false;
   }
 
   viewEl.style.display = "flex";
   viewEl.style.flexDirection = "column";
   viewEl.style.overflow = "hidden";
 
-  if (!store.state.sessions.length && !currentSessionId) {
-    viewEl.append(h("div", { class: "empty", style: { flex: "1" } },
-      h("span", { class: "icon", html: icons.chat }),
-      h("div", { class: "title" }, "开始一个 Agent 会话"),
-      h("div", {}, "左侧新建会话，或先到 Agents 页创建你的 Agent。")));
+  if (!currentSessionId) {
+    renderLanding(viewEl);
     return;
   }
 
   viewEl.append(
     h("div", { id: "chat-scroll", style: { flex: "1 1 auto", minHeight: "0", overflowY: "auto" } },
-      h("div", { id: "chat-messages", style: { maxWidth: "860px", margin: "0 auto", padding: "18px 20px" } })),
+      h("div", { id: "chat-messages", style: { maxWidth: "780px", margin: "0 auto", padding: "24px 24px 12px" } })),
     h("div", { id: "composer-bar", style: { flex: "none" } }),
   );
-  renderMessages();
+  wireScrollPinning();
+  renderMessages().then(() => {
+    openStream();      // always-on stream: live updates + other-tab runs
+    attachIfRunning(); // composer state when entering a session mid-run
+    recoverPendingInteractions(); // unresolved approval/ask cards (M10)
+    refreshTodosPanel();
+  });
+}
+
+export function onLeave() {
+  closeStream();
+  clearTimeout(reconnectTimer);
+  bubble = null;
+  runActive = false;
+  lastRunStats = null;
+}
+
+function resetSessionState() {
+  closeStream();
+  clearTimeout(reconnectTimer);
+  bubble = null;
+  runActive = false;
+  lastRunStats = null;
+  lastSeq = 0;
+  liveCards = new Map();
+  interactionCards = new Map();
 }
 
 async function renderMessages() {
   const container = document.getElementById("chat-messages");
   if (!container) return;
+  delete container.dataset.loaded;
   clear(container);
 
-  if (!currentSessionId) {
-    container.append(h("div", { class: "empty", style: { padding: "120px 20px" } },
-      h("span", { class: "icon", html: icons.chat }),
-      h("div", { class: "title" }, "选择或新建一个会话")));
-    renderComposer();
-    return;
-  }
+  if (!currentSessionId) return;
 
   let rows = [];
   try {
@@ -84,58 +110,75 @@ async function renderMessages() {
   } catch (e) {
     container.append(h("div", { class: "empty" }, String(e.message || e)));
     renderComposer();
+    container.dataset.loaded = "1";
     return;
   }
 
   if (!rows.length) {
-    container.append(h("div", { class: "empty", style: { padding: "100px 20px" } },
-      h("div", { class: "title" }, "新会话"),
-      h("div", {}, "发送第一条消息，Agent 将基于真实 Runtime 开始工作。")));
+    container.append(h("div", { class: "chat-hello" },
+      h("div", { class: "chat-hello-icon", html: icons.chat }),
+      h("div", { class: "chat-hello-title" }, "新会话"),
+      h("div", { class: "chat-hello-sub" }, "发送第一条消息，Agent 将基于真实 Runtime 开始工作。")));
   }
   for (const row of rows) {
     if (row.status === "empty") continue;
+    if (row.status === "streaming" && row.role === "assistant") {
+      // entering mid-run: rehydrate the durable streaming row as the live bubble
+      openLiveBubble(row.seq, row.content || "");
+      continue;
+    }
     container.append(nodeForHistoryRow(row));
   }
   renderComposer();
+  container.dataset.loaded = "1";
   scrollBottom(true);
 }
 
 function nodeForHistoryRow(row) {
-  if (row.role === "user") return userBubble(row.content, row.created_at);
+  if (row.role === "user") return userBubble(row.content, row.created_at, row.seq);
   if (row.role === "tool") {
     const call = (row.tool_calls && row.tool_calls[0]) || {};
+    const isDelegation = Boolean(call.delegation_run_id);
     const card = toolCallCard({
       callId: row.tool_call_id || String(row.seq),
-      name: call.name || "tool",
+      name: call.display_name || call.name || "tool",
       args: call.arguments ?? {},
+      handoff: isDelegation,
+      owner: call.owner || null, // a step made inside a delegation by its worker
     });
     if (row.status === "failed") {
       card.setFailed({ error: row.error_text || row.content, duration: row.timing?.duration_ms });
     } else {
-      card.setCompleted({ duration: row.timing?.duration_ms, result: row.content });
+      card.setCompleted({
+        duration: row.timing?.duration_ms, result: row.content,
+        traceRunId: call.delegation_run_id || null,
+        onViewTrace: (runId) => openDelegationTrace(runId, call.display_name || call.name),
+      });
     }
+    card.el.dataset.seq = row.seq;
     return card.el;
   }
   // assistant (skip streaming/empty leftovers — they are superseded rows)
-  return assistantBubble(row.content || `（${row.status}）`, row.created_at, row.error_text);
+  return assistantBubble(row.content || `（${row.status}）`, row.created_at, row.error_text, false, row.seq);
 }
 
 /* ---------------- bubbles ---------------- */
 
-function userBubble(content, ts) {
-  return h("div", { class: "msg row", style: { justifyContent: "flex-end", marginBottom: "14px" } },
+function userBubble(content, ts, seq = null) {
+  const el = h("div", { class: "msg row user-row" },
     h("div", { class: "msg-bubble user" },
-      h("div", { class: "msg-meta" }, "You · ", fmtTime(ts)),
       h("div", { class: "msg-content", style: { whiteSpace: "pre-wrap" } }, content || "")));
+  if (seq !== null) el.dataset.seq = seq;
+  return el;
 }
 
-function assistantBubble(content, ts, errorText = null, streaming = false) {
+function assistantBubble(content, ts, errorText = null, streaming = false, seq = null) {
   const body = h("div", { class: "msg-content" });
-  const el = h("div", { class: "msg row", style: { justifyContent: "flex-start", marginBottom: "14px" } },
+  const el = h("div", { class: "msg row" },
     h("div", { class: `msg-bubble agent${streaming ? " streaming" : ""}` },
-      h("div", { class: "msg-meta" }, "Agent · ", fmtTime(ts)),
       body,
       errorText ? h("div", { class: "danger-text small mt-8" }, errorText) : null));
+  if (seq !== null) el.dataset.seq = seq;
   if (content) body.appendChild(renderMarkdown(content));
   else if (streaming) body.append(h("span", { class: "caret" }));
   return el;
@@ -143,15 +186,16 @@ function assistantBubble(content, ts, errorText = null, streaming = false) {
 
 /* ---------------- live streaming bubble ---------------- */
 
-function openLiveBubble() {
+function openLiveBubble(seq = null, initialText = "") {
   closeBubble();
-  const body = h("div", { class: "msg-content" }, h("span", { class: "caret" }));
-  const el = h("div", { class: "msg row", style: { justifyContent: "flex-start", marginBottom: "14px" } },
-    h("div", { class: "msg-bubble agent streaming" },
-      h("div", { class: "msg-meta" }, "Agent · 生成中…"),
-      body));
+  const body = h("div", { class: "msg-content" });
+  const el = h("div", { class: "msg row" },
+    h("div", { class: "msg-bubble agent streaming" }, body));
+  if (seq !== null) el.dataset.seq = seq;
   appendToChat(el);
-  bubble = { el, body, raw: "", timer: null };
+  bubble = { el, body, raw: initialText, timer: null, seq };
+  if (initialText) body.replaceChildren(renderMarkdown(initialText), h("span", { class: "caret" }));
+  else body.append(h("span", { class: "caret" }));
   scrollBottom();
 }
 
@@ -179,12 +223,17 @@ function closeBubble() {
 
 /* ---------------- tool cards / plan notes ---------------- */
 
-function appendToolCard(callId, name, args, handoff) {
-  const card = toolCallCard({ callId, name, args, handoff });
+function appendToolCard(callId, name, args, handoff, owner = null) {
+  const card = toolCallCard({ callId, name, args, handoff, owner });
   card.setRunning();
   appendToChat(card.el);
   scrollBottom();
   return card;
+}
+
+// A delegation (worker / sub-agent) links to its own trace once it has run.
+function openDelegationTrace(runId, label) {
+  showTraceModal({ run_id: runId, task: label });
 }
 
 function appendPlanNote(plan) {
@@ -199,95 +248,199 @@ function appendPlanNote(plan) {
 }
 
 /* ------------------------------------------------------------------ */
+/* landing (no session): type to start a new conversation              */
+/* ------------------------------------------------------------------ */
+
+function renderLanding(viewEl) {
+  const agents = store.state.agents;
+  const inner = h("div", { class: "landing-inner" },
+    h("div", { class: "landing-logo", html: icons.bolt }),
+    h("div", { class: "landing-title" }, "今天要做什么？"),
+    h("div", { class: "landing-sub" }, agents.length
+      ? "描述你的任务，回车即创建新会话并开始执行"
+      : "当前工作空间还没有 Agent，先创建一个"),
+    composerCard({ landing: true }),
+    !agents.length
+      ? h("button", {
+        class: "btn primary mt-8", onclick: createDefaultAgent,
+      }, "创建默认 Agent")
+      : null);
+  viewEl.append(h("div", { class: "chat-landing" }, inner));
+}
+
+async function createDefaultAgent() {
+  try {
+    await api.post(`/api/workspaces/${store.state.workspaceId}/agents`, {
+      name: "assistant",
+      description: "通用助手 Agent（基于 ToolCallingAgent）",
+      instructions: "你是 PyAgent 工作台中的通用助手，回答要简洁、准确，需要时调用可用工具。",
+      enable_file_tools: false,
+      enable_shell: false,
+      enable_memory: false,
+    });
+    await store.refreshAgents();
+    const viewEl = document.getElementById("view");
+    if (viewEl) { clear(viewEl); render(viewEl, store.state.route); }
+    toast("已创建默认 Agent，可以开始对话了", "success");
+  } catch (e) { toast(String(e.message || e), "error"); }
+}
+
+/* ------------------------------------------------------------------ */
 /* composer                                                           */
 /* ------------------------------------------------------------------ */
+
+function autoSize(ta) {
+  ta.style.height = "auto";
+  ta.style.height = `${Math.min(ta.scrollHeight, 180)}px`;
+}
+
+function composerCard({ landing = false } = {}) {
+  const agents = store.state.agents;
+  const session = landing
+    ? null
+    : store.state.sessions.find((s) => s.session_id === currentSessionId);
+
+  const agentSelect = h("select", {
+    class: "composer-agent", title: "使用的 Agent",
+    onchange: async () => {
+      if (landing || !currentSessionId || !agentSelect.value) return;
+      try {
+        await api.patch(`/api/sessions/${currentSessionId}`, { agent_id: agentSelect.value });
+        toast("已切换 Agent（下一轮对话生效）", "success");
+        await store.refreshSessions();
+      } catch (e) { toast(String(e.message || e), "error"); }
+    },
+  },
+  ...agents.map((a) => h("option", {
+    value: a.agent_id,
+    selected: (session ? session.agent_id === a.agent_id : false) || undefined,
+  }, a.name)),
+  !agents.length ? h("option", {}, "（无 Agent）") : "");
+
+  const textarea = h("textarea", {
+    class: "composer-input",
+    placeholder: landing
+      ? "给 Agent 派个任务…"
+      : (runActive ? "Agent 正在执行…" : "给 Agent 派任务…（Enter 发送，Shift+Enter 换行）"),
+    rows: 1,
+    disabled: !landing && (!currentSessionId || runActive) || undefined,
+    onkeydown: (e) => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(textarea, agentSelect, landing); }
+    },
+    oninput: () => autoSize(textarea),
+  });
+
+  const sendBtn = h("button", {
+    class: "btn primary icon-only composer-send", title: "发送", html: icons.send,
+    disabled: !landing && (!currentSessionId || runActive) || undefined,
+    onclick: () => submit(textarea, agentSelect, landing),
+  });
+  const stopBtn = h("button", {
+    class: "btn danger icon-only", title: "停止执行", html: icons.stop,
+    style: { display: runActive ? "" : "none" },
+    onclick: () => stopRun(),
+  });
+  const regenBtn = h("button", {
+    class: "btn ghost icon-only sm", title: "重新生成上一条回答", html: icons.refresh,
+    style: { display: landing || runActive ? "none" : "" },
+    onclick: () => regenerate(),
+  });
+
+  const card = h("div", { class: "composer-card" },
+    h("div", { class: "composer-box" }, textarea),
+    h("div", { class: "composer-foot" },
+      agentSelect,
+      h("span", { class: "grow" }),
+      regenBtn,
+      stopBtn,
+      sendBtn));
+  setTimeout(() => autoSize(textarea), 0);
+  return card;
+}
+
+async function submit(textarea, agentSelect, landing) {
+  const text = textarea.value.trim();
+  if (!text) return;
+  if (landing || !currentSessionId) {
+    textarea.disabled = true;
+    await createSessionAndSend(text, agentSelect && agentSelect.value ? agentSelect.value : null);
+  } else {
+    if (runActive) return;
+    textarea.value = "";
+    autoSize(textarea);
+    await sendText(text, true);
+  }
+}
+
+async function createSessionAndSend(text, agentId) {
+  try {
+    const session = await api.post(
+      `/api/workspaces/${store.state.workspaceId}/sessions`,
+      { title: null, agent_id: agentId });
+    await store.refreshSessions();
+    currentSessionId = session.session_id; // hashchange render keeps this identity
+    location.hash = `#/chat/${session.session_id}`;
+    // wait until the router has re-rendered AND history fetch has settled,
+    // so the optimistic bubble below cannot be wiped by renderMessages
+    if (!(await waitForDom(".composer-input"))) throw new Error("会话视图未就绪");
+    if (!(await waitForDom("#chat-messages[data-loaded]"))) throw new Error("会话视图未就绪");
+    await sendText(text, true);
+  } catch (e) {
+    toast(String(e.message || e), "error");
+    if (document.querySelector(".composer-input")) document.querySelector(".composer-input").disabled = false;
+  }
+}
+
+function waitForDom(selector, tries = 40) {
+  return (async () => {
+    for (let i = 0; i < tries; i++) {
+      if (document.querySelector(selector)) return true;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return false;
+  })();
+}
 
 function renderComposer() {
   const bar = document.getElementById("composer-bar");
   if (!bar) return;
   clear(bar);
-  const session = store.state.sessions.find((s) => s.session_id === currentSessionId);
-  const agents = store.state.agents;
-
-  agentSelect = h("select", { class: "select", style: { width: "200px" }, title: "当前会话使用的 Agent" },
-    ...agents.map((a) => h("option", {
-      value: a.agent_id,
-      selected: session && session.agent_id === a.agent_id || undefined,
-    }, a.name)),
-    agents.length ? "" : h("option", {}, "（无 Agent）"));
-  agentSelect.addEventListener("change", async () => {
-    if (!currentSessionId || !agentSelect.value) return;
-    try {
-      await api.patch(`/api/sessions/${currentSessionId}`, { agent_id: agentSelect.value });
-      toast("已切换 Agent（下一轮对话生效）", "success");
-      await store.refreshSessions();
-    } catch (e) { toast(String(e.message || e), "error"); }
-  });
-
-  const textarea = h("textarea", {
-    class: "textarea composer-input",
-    placeholder: currentSessionId
-      ? (runActive ? "Agent 正在执行…" : "给 Agent 派任务…（Enter 发送，Shift+Enter 换行）")
-      : "先选择或新建会话",
-    rows: 2,
-    disabled: !currentSessionId || runActive || undefined,
-    onkeydown: (e) => {
-      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
-    },
-  });
-
-  const sendBtn = h("button", {
-    class: "btn primary", title: "发送", html: icons.send,
-    disabled: !currentSessionId || runActive || undefined,
-    onclick: () => send(),
-  });
-  const stopBtn = h("button", {
-    class: "btn danger", title: "停止执行", html: icons.stop,
-    style: { display: runActive ? "" : "none" },
-    onclick: () => stopRun(),
-  });
-  const regenBtn = h("button", {
-    class: "btn ghost", title: "重新生成上一条回答",
-    onclick: () => regenerate(),
-  }, "↻ 重新生成");
-  regenBtn.style.display = runActive ? "none" : "";
-
-  bar.style.cssText = "flex:none;border-top:1px solid var(--border-0);background:var(--bg-1);padding:10px 20px;";
-  bar.append(h("div", { style: { maxWidth: "860px", margin: "0 auto" } },
-    h("div", { class: "row mb-8" },
-      agentSelect,
-      h("span", { class: "grow" }),
-      regenBtn),
-    h("div", { class: "row", style: { alignItems: "flex-end" } },
-      h("div", { class: "grow" }, textarea),
-      stopBtn, sendBtn)));
+  bar.append(h("div", { class: "composer-wrap" }, composerCard({ landing: false })));
 }
 
-async function send() {
-  const textarea = document.querySelector(".composer-input");
-  if (!textarea || !textarea.value.trim() || !currentSessionId) return;
-  const text = textarea.value.trim();
-  textarea.value = "";
-  const ok = await startRun(`/api/sessions/${currentSessionId}/chat`, { text });
-  if (!ok) textarea.value = text; // restore the draft when the run did not start
+async function sendText(text, optimistic) {
+  const sessionId = currentSessionId;
+  if (!sessionId) return null;
+  let optimisticEl = null;
+  if (optimistic) {
+    const container = document.getElementById("chat-messages");
+    if (container) {
+      container.querySelector(".chat-hello")?.remove();
+      optimisticEl = userBubble(text, Date.now() / 1000);
+      container.append(optimisticEl);
+      scrollBottom(true);
+    }
+  }
+  let resp;
+  try {
+    resp = await api.post(`/api/sessions/${sessionId}/chat`, { text });
+  } catch (e) {
+    toast(String(e.message || e), "error");
+    optimisticEl?.remove(); // the run did not start — drop the optimistic bubble
+    return null;
+  }
+  setRunActive(true);
+  openStream(); // no-op when already attached; recovers a dropped connection
+  return resp;
 }
 
 async function regenerate() {
   if (!currentSessionId || runActive) return;
-  await startRun(`/api/sessions/${currentSessionId}/regenerate`, {});
-}
-
-async function startRun(url, body) {
-  let resp;
   try {
-    resp = await api.post(url, body);
-  } catch (e) {
-    toast(String(e.message || e), "error");
-    return false;
-  }
-  setRunActive(true);
-  openStream();
-  return true;
+    await api.post(`/api/sessions/${currentSessionId}/regenerate`, {});
+    setRunActive(true);
+    openStream();
+  } catch (e) { toast(String(e.message || e), "error"); }
 }
 
 async function stopRun() {
@@ -295,6 +448,7 @@ async function stopRun() {
   try {
     const resp = await api.post(`/api/sessions/${currentSessionId}/stop`, {});
     if (!resp.stopped) toast("当前没有正在运行的任务");
+    else toast("已请求停止：等待中的审批/提问已关闭，生成与工具将立即中断", "success");
   } catch (e) { toast(String(e.message || e), "error"); }
 }
 
@@ -311,23 +465,46 @@ function setRunActive(active) {
 /* SSE event stream                                                   */
 /* ------------------------------------------------------------------ */
 
-let liveCards = new Map(); // callId → card
-
-function openStream() {
-  if (sse || !currentSessionId) return;
+async function openStream() {
+  if (!currentSessionId || sse || sseConnecting) return;
+  sseConnecting = true;
+  const sessionId = currentSessionId;
+  let since = 0;
+  try {
+    const state = await api.get(`/api/sessions/${sessionId}/run`);
+    since = state.seq || 0; // attach at "now": no stale replay, no missed events
+  } catch { since = 0; }
+  if (sessionId !== currentSessionId) { sseConnecting = false; return; } // switched meanwhile
+  lastSeq = Math.max(lastSeq, since);
   sse = sseConnect({
-    url: `/api/sessions/${currentSessionId}/stream`,
+    url: `/api/sessions/${sessionId}/stream`,
+    sinceSeq: since,
     onEvent: handleEvent,
-    onError: () => { /* stream broken without stream_closed: recover to idle */ },
+    onError: scheduleReconnect,
   });
+  sseConnecting = false;
+}
+
+function scheduleReconnect() {
+  sse = null;
+  if (!currentSessionId) return;
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(() => { openStream().catch(() => {}); }, 2000);
+}
+
+async function attachIfRunning() {
+  if (!currentSessionId) return;
+  try {
+    const state = await api.get(`/api/sessions/${currentSessionId}/run`);
+    if (state.active) setRunActive(true);
+    else closeBubble(); // stale streaming row (crashed run): paint it statically
+  } catch { /* server unavailable */ }
 }
 
 function closeStream() {
   if (sse) { sse.close(); sse = null; }
   liveCards = new Map();
 }
-
-let lastSeq = 0;
 
 function handleEvent(event) {
   if (event.seq <= lastSeq) return; // dedupe replays
@@ -341,38 +518,61 @@ function handleEvent(event) {
       if (data.resumed_from) appendStatusLine(`↻ 已从暂停点恢复运行（checkpoint: ${data.resumed_from.slice(0, 8)}…）`, "");
       break;
     case "message_started":
-      openLiveBubble();
+      openLiveBubble(data.message_seq || null);
       break;
     case "message_delta":
       appendLiveText(data.text || "");
       break;
     case "message_completed":
-      // replace the streaming bubble with the authoritative final content
-      replaceLastAssistant(data.content);
+      finalizeAssistant(data.message_seq, data.content);
       break;
     case "tool_started":
-      liveCards.set(data.call_id, appendToolCard(data.call_id, data.tool_name, data.arguments, data.handoff));
-      noteToolInContext(data.tool_name, "running");
+      // task = ephemeral subagent delegation — render with the 委派 style so
+      // it reads as an agent invocation, not a plain tool call. ``owner`` = a
+      // call made INSIDE a delegation by the worker/sub-agent: nested card.
+      liveCards.set(data.call_id, appendToolCard(
+        data.call_id, data.tool_name, data.arguments, data.handoff || data.tool_name === "task", data.owner || null));
       break;
     case "agent_handoff":
-      liveCards.set(data.call_id, appendToolCard(data.call_id, data.tool_name, data.arguments, true));
+      liveCards.set(data.call_id, appendToolCard(
+        data.call_id, data.display_name || data.tool_name, data.arguments, true));
       break;
     case "tool_completed":
     case "agent_handoff_completed": {
       const card = liveCards.get(data.call_id);
-      if (card) card.setCompleted({ duration: data.duration_ms, result: data.result_preview });
-      noteToolInContext(data.tool_name, "success", data.duration_ms);
+      if (card) card.setCompleted({
+        duration: data.duration_ms, result: data.result_preview,
+        traceRunId: data.delegation_run_id || null,
+        onViewTrace: (runId) => openDelegationTrace(runId, data.display_name || data.tool_name),
+      });
+      if ((data.tool_name || "").startsWith("todo_")) refreshTodosPanel();
       break;
     }
     case "tool_failed": {
       const card = liveCards.get(data.call_id);
       if (card) card.setFailed({ error: data.error, resultStatus: data.status });
-      noteToolInContext(data.tool_name, data.status || "failed");
       break;
     }
     case "planning_step":
       appendPlanNote(data.plan || "");
       break;
+    // --- M10 human-in-the-loop: approvals + ask_user -------------------
+    case "approval_required":
+      appendInteractionCard(approvalCard(currentSessionId, { ...data, args: data.arguments }));
+      break;
+    case "approval_resolved": {
+      const approval = interactionCards.get(data.request_id);
+      if (approval) approval.setResolved(data.approved, data.timed_out);
+      break;
+    }
+    case "ask_user":
+      appendInteractionCard(askUserCard(currentSessionId, data));
+      break;
+    case "ask_user_answered": {
+      const ask = interactionCards.get(data.request_id);
+      if (ask) ask.setAnswered(data.answer || "", data.timed_out);
+      break;
+    }
     case "step_completed":
       if (lastRunStats) {
         lastRunStats.steps += 1;
@@ -386,6 +586,7 @@ function handleEvent(event) {
       setRunActive(false);
       refreshSessionsQuiet();
       refreshRunsPanel();
+      refreshTodosPanel();
       break;
     case "run_failed":
       closeBubble();
@@ -410,23 +611,85 @@ function handleEvent(event) {
   }
 }
 
-function replaceLastAssistant(content) {
+function finalizeAssistant(messageSeq, content) {
   closeBubble();
-  // If the bubble already shows this text, keep it; otherwise patch the last
-  // assistant bubble (the runtime may reuse the row without extra deltas).
   const container = document.getElementById("chat-messages");
   if (!container) return;
-  const bubbles = container.querySelectorAll(".msg-bubble.agent .msg-content");
-  const last = bubbles[bubbles.length - 1];
-  if (last && !last.textContent.trim()) {
-    last.replaceChildren(renderMarkdown(content));
+  const target = messageSeq !== null && messageSeq !== undefined
+    ? container.querySelector(`[data-seq="${messageSeq}"] .msg-content`)
+    : null;
+  if (target) {
+    target.replaceChildren(renderMarkdown(content || ""));
+  } else if ((content || "").trim()) {
+    // no matching row rendered (e.g. stream attached after completion): append
+    container.append(assistantBubble(content, Date.now() / 1000));
   }
   scrollBottom();
 }
 
 function appendStatusLine(text, cls) {
-  appendToChat(h("div", { class: `small ${cls} mb-8`, style: { opacity: 0.85 } }, text));
+  appendToChat(h("div", { class: `small ${cls} mb-8 status-line`, style: { opacity: 0.85 } }, text));
   scrollBottom();
+}
+
+/* ---------------- M10: interaction cards + recovery ---------------- */
+
+function appendInteractionCard(card) {
+  if (interactionCards.has(card.el.dataset.requestId)) return; // duplicate delivery
+  interactionCards.set(card.el.dataset.requestId, card);
+  appendToChat(card.el);
+  scrollBottom();
+}
+
+/** Reconnect / late-attach recovery: pending cards live only server-side
+ * (their events published once), so poll them instead of relying on replay. */
+async function recoverPendingInteractions() {
+  if (!currentSessionId) return;
+  let pending = [];
+  try {
+    pending = await api.get(`/api/sessions/${currentSessionId}/pending`);
+  } catch { return; }
+  for (const req of pending || []) {
+    if (interactionCards.has(req.request_id)) continue;
+    if (req.kind === "approval") {
+      appendInteractionCard(approvalCard(currentSessionId, req));
+    } else {
+      appendInteractionCard(askUserCard(currentSessionId, req));
+    }
+  }
+}
+
+/* ---------------- M10: session task list panel ---------------- */
+
+const TODO_MARKS = { pending: "[ ]", in_progress: "[~]", completed: "[x]" };
+
+async function refreshTodosPanel() {
+  const host = document.getElementById("ctx-todos");
+  if (!host || !currentSessionId) return;
+  let data = null;
+  try {
+    data = await api.get(`/api/sessions/${currentSessionId}/todos`);
+  } catch { return; }
+  clear(host);
+  const items = data.items || [];
+  const done = items.filter((t) => t.status === "completed").length;
+  host.append(h("div", { class: "ctx-title" }, `任务清单（${done}/${items.length}）`));
+  if (!items.length) {
+    host.append(h("div", { class: "ctx-card muted small" }, "Agent 尚未创建任务清单（todo_write）。"));
+    return;
+  }
+  const card = h("div", { class: "ctx-card" });
+  for (const item of items) {
+    const mark = TODO_MARKS[item.status] || "[ ]";
+    card.append(h("div", {
+      class: `row todo-row${item.status === "completed" ? " done" : ""}`,
+      style: { padding: "3px 0", fontSize: "12.5px", gap: "6px" },
+      title: item.status,
+    },
+    h("span", { class: `mono${item.status === "in_progress" ? " accent-text" : " muted"}` }, mark),
+    h("span", { class: "grow" }, item.content)));
+  }
+  host.append(card);
 }
 
 function appendToChat(el) {
@@ -436,6 +699,13 @@ function appendToChat(el) {
 }
 
 let scrollPinned = true;
+function wireScrollPinning() {
+  const scroller = document.getElementById("chat-scroll");
+  if (!scroller) return;
+  scroller.onscroll = () => {
+    scrollPinned = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 90;
+  };
+}
 function scrollBottom(force = false) {
   const scroller = document.getElementById("chat-scroll");
   if (!scroller) return;
@@ -466,7 +736,7 @@ export function renderContext(panelEl, ctx) {
         kv("状态", session.status),
         kv("创建", fmtTime(session.created_at)),
         kv("更新", fmtTime(session.updated_at)))
-      : h("div", { class: "ctx-card muted" }, "未选择会话")));
+      : h("div", { class: "ctx-card muted" }, "输入消息即可开启新会话")));
 
   panelEl.append(h("div", { class: "ctx-section" },
     h("div", { class: "ctx-title" }, "当前 Agent"),
@@ -479,12 +749,19 @@ export function renderContext(panelEl, ctx) {
         h("div", { class: "row wrap mt-8" },
           agent.enable_file_tools ? h("span", { class: "badge teal" }, "文件工具") : null,
           agent.enable_shell ? h("span", { class: "badge warning" }, "Shell") : null,
+          agent.enable_python ? h("span", { class: "badge teal" }, "Python") : null,
+          agent.enable_web ? h("span", { class: "badge teal" }, "Web") : null,
+          agent.enable_tasks ? h("span", { class: "badge teal" }, "任务清单") : null,
           agent.enable_memory ? h("span", { class: "badge purple" }, "记忆") : null,
+          agent.enable_subagents !== false ? h("span", { class: "badge purple" }, "子agent") : null,
           (agent.tool_names || []).length ? h("span", { class: "badge" }, `${agent.tool_names.length} 插件工具`) : null))
       : h("div", { class: "ctx-card muted" }, "未绑定 Agent")));
 
   panelEl.append(h("div", { id: "ctx-run", class: "ctx-section" }));
   renderContextPanelLive();
+
+  panelEl.append(h("div", { id: "ctx-todos", class: "ctx-section" }));
+  refreshTodosPanel();
 
   panelEl.append(h("div", { id: "ctx-runs", class: "ctx-section" }));
   refreshRunsPanel();
@@ -618,8 +895,6 @@ async function showTraceModal(run) {
   });
 }
 
-function noteToolInContext() { /* reserved: aggregated tool list lands with plugin logs */ }
-
 function kv(k, v) {
   return h("div", { class: "ctx-kv" }, h("span", { class: "k" }, k), h("span", { class: "v" }, String(v)));
 }
@@ -628,32 +903,29 @@ function kv(k, v) {
 
 export function newSession() {
   const agents = store.state.agents;
-  const body = h("div", {},
-    h("div", { class: "field" },
-      h("label", {}, "会话标题（可选）"),
-      h("input", { class: "input", id: "ns-title", placeholder: "留空自动命名" })),
-    h("div", { class: "field" },
-      h("label", {}, "选择 Agent"),
-      agents.length
-        ? h("select", { class: "select", id: "ns-agent" },
-          ...agents.map((a, i) => h("option", {
-            value: a.agent_id, selected: i === 0 || undefined,
-          }, `${a.name}${a.description ? ` — ${truncate(a.description, 40)}` : ""}`)))
-        : h("div", { class: "muted small" }, "当前工作空间还没有 Agent，先到 Agents 页创建。")));
+  const titleInput = h("input", { class: "input", placeholder: "留空自动命名" });
+  const agentSelect = agents.length
+    ? h("select", { class: "select" },
+      ...agents.map((a, i) => h("option", {
+        value: a.agent_id, selected: i === 0 || undefined,
+      }, `${a.name}${a.description ? ` — ${truncate(a.description, 40)}` : ""}`)))
+    : h("div", { class: "muted small" }, "当前工作空间还没有 Agent，先到 Agents 页创建。");
   const m = modal({
     title: "新建会话",
-    body,
+    body: h("div", {},
+      h("div", { class: "field" }, h("label", {}, "会话标题（可选）"), titleInput),
+      h("div", { class: "field" }, h("label", {}, "选择 Agent"), agentSelect),
+      h("div", { class: "hint" }, "提示：在 Chat 页直接输入消息也会自动创建会话。")),
     footer: [
       h("button", { class: "btn", onclick: () => m.close() }, "取消"),
       h("button", {
         class: "btn primary", onclick: async () => {
-          const agentSel = body.querySelector("#ns-agent");
           try {
             const session = await api.post(
               `/api/workspaces/${store.state.workspaceId}/sessions`,
               {
-                title: body.querySelector("#ns-title").value || null,
-                agent_id: agentSel && agentSel.value ? agentSel.value : null,
+                title: titleInput.value || null,
+                agent_id: agentSelect && agentSelect.value ? agentSelect.value : null,
               });
             await store.refreshSessions();
             m.close();

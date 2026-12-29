@@ -43,6 +43,16 @@ RUN_COMPLETED = "run_completed"
 RUN_FAILED = "run_failed"
 RUN_INTERRUPTED = "execution_interrupted"
 
+# --- human-in-the-loop (M10): approval gate + mid-run questions ------------
+# Published by services/interaction.py; resolved via POST .../respond. The
+# run thread blocks until the answer or the timeout, so these events are
+# published ONCE — a UI that attaches late must recover state through
+# GET /api/sessions/{id}/pending instead of relying on SSE replay.
+APPROVAL_REQUIRED = "approval_required"
+APPROVAL_RESOLVED = "approval_resolved"
+ASK_USER = "ask_user"
+ASK_USER_ANSWERED = "ask_user_answered"
+
 # --- workflow execution events --------------------------------------------
 WORKFLOW_STARTED = "workflow_started"
 NODE_STARTED = "node_started"

@@ -8,6 +8,7 @@ import { api } from "./api.js";
 import { icons } from "./icons.js";
 import { store } from "./store.js";
 import { clear, h, modal, toast } from "./ui.js";
+import { pickFolder } from "./components/folder_picker.js";
 import * as chatView from "./views/chat_view.js";
 import * as agentsView from "./views/agents_view.js";
 import * as workflowsView from "./views/workflows_view.js";
@@ -72,8 +73,12 @@ function currentView() {
   return VIEWS[store.state.route.name];
 }
 
+let prevView = null;
+
 function renderMain() {
   const view = currentView();
+  if (prevView && prevView !== view && prevView.onLeave) prevView.onLeave();
+  prevView = view;
   const { title, desc } = view;
   const topbar = clear(document.getElementById("topbar"));
   const main = clear(document.getElementById("view"));
@@ -97,6 +102,10 @@ function renderContext() {
   if (view.renderContext) view.renderContext(panel, store.state.route);
   else panel.append(h("div", { class: "ctx-section ctx-card muted" }, "此视图暂无上下文信息。"));
 }
+
+// Views refresh the right panel after in-place mutations (agent selection,
+// todo updates) by dispatching "ctx:refresh" — main.js owns the DOM node.
+document.addEventListener("ctx:refresh", renderContext);
 
 /* ------------------------------------------------------------------ */
 /* sidebar                                                            */
@@ -225,32 +234,49 @@ function workspaceSwitcher() {
 
 function manageWorkspaces() {
   const listEl = h("div", {});
+  const nameInput = h("input", { class: "input", placeholder: "名称，如：我的项目" });
+  const pathInput = h("input", { class: "input", placeholder: "选择或输入绝对路径" });
+
+  const refreshSessions = async () => {
+    await Promise.all([store.refreshAgents(), store.refreshSessions()]);
+  };
+
   const renderList = () => {
     clear(listEl);
     for (const w of store.state.workspaces) {
-      listEl.append(h("div", { class: "row mb-8", style: { justifyContent: "space-between" } },
-        h("div", {},
-          h("div", {}, h("strong", {}, w.name)),
-          h("div", { class: "muted small" }, w.root_path)),
+      const isCurrent = w.workspace_id === store.state.workspaceId;
+      listEl.append(h("div", { class: `ws-row${isCurrent ? " current" : ""}` },
+        h("div", { class: "ws-row-main" },
+          h("div", { class: "row" },
+            h("strong", {}, w.name),
+            isCurrent ? h("span", { class: "badge accent" }, "当前") : null),
+          h("div", { class: "muted small mono ws-path", title: w.root_path }, w.root_path)),
         h("div", { class: "row" },
-          w.workspace_id === store.state.workspaceId
-            ? h("span", { class: "badge accent" }, "当前")
-            : h("button", {
-              class: "btn sm", onclick: async () => {
-                store.saveSaved({ workspaceId: w.workspace_id });
-                await store.refreshWorkspaces(w.workspace_id);
-                await Promise.all([store.refreshAgents(), store.refreshSessions()]);
-                renderList(); renderSidebar();
-              },
-            }, "切换"),
+          !isCurrent ? h("button", {
+            class: "btn sm", onclick: async () => {
+              store.saveSaved({ workspaceId: w.workspace_id });
+              await store.refreshWorkspaces(w.workspace_id);
+              await refreshSessions();
+              location.hash = "#/chat";
+              route();
+              renderList(); renderSidebar();
+            },
+          }, "切换") : null,
+          h("button", {
+            class: "btn sm ghost", onclick: () => editWorkspace(w, renderList),
+          }, "编辑"),
           store.state.workspaces.length > 1
             ? h("button", {
               class: "btn ghost icon-only sm", title: "删除", html: icons.trash,
               onclick: async () => {
                 if (!confirm(`删除工作空间「${w.name}」？（目录与文件不受影响）`)) return;
                 await api.delete(`/api/workspaces/${w.workspace_id}`);
-                await store.refreshWorkspaces();
-                await Promise.all([store.refreshAgents(), store.refreshSessions()]);
+                if (store.state.workspaceId === w.workspace_id) {
+                  await store.refreshWorkspaces();
+                  await refreshSessions();
+                  location.hash = "#/chat";
+                  route();
+                }
                 renderList(); renderSidebar();
               },
             }) : null)));
@@ -259,33 +285,80 @@ function manageWorkspaces() {
   };
   renderList();
 
-  const nameInput = h("input", { class: "input", placeholder: "名称，如：我的项目" });
-  const pathInput = h("input", { class: "input", placeholder: "绝对路径，如 D:\\work\\myproject" });
-  const body = h("div", {},
-    listEl,
-    h("hr", { class: "mb-16 mt-16", style: { border: "none", borderTop: "1px solid var(--border-0)" } }),
-    h("div", { class: "field" }, h("label", {}, "新建工作空间"), nameInput),
-    h("div", { class: "field" },
-      pathInput,
-      h("div", { class: "hint" }, "Agent 的文件工具将以该目录为沙箱边界（Phase 3+ 生效）")));
+  const browseBtn = h("button", {
+    class: "btn", onclick: async () => {
+      const picked = await pickFolder({ title: "选择工作空间文件夹", confirmLabel: "使用此文件夹" });
+      if (picked) pathInput.value = picked;
+    },
+  }, "浏览…");
 
   const m = modal({
-    title: "工作空间管理",
-    body,
+    title: "工作空间",
+    body: h("div", {},
+      listEl,
+      h("div", { class: "ws-divider" }),
+      h("div", { class: "field" }, h("label", {}, "新建工作空间"), nameInput),
+      h("div", { class: "field" },
+        h("label", {}, "文件夹"),
+        h("div", { class: "row" }, h("div", { class: "grow" }, pathInput), browseBtn),
+        h("div", { class: "hint" }, "Agent 的文件工具将以该目录为沙箱边界；目录不存在时自动创建。")),
+      h("div", { class: "row", style: { justifyContent: "flex-end" } },
+        h("button", {
+          class: "btn primary", onclick: async () => {
+            if (!nameInput.value.trim() || !pathInput.value.trim()) { toast("名称与路径必填", "error"); return; }
+            try {
+              const ws = await api.post("/api/workspaces", {
+                name: nameInput.value.trim(), root_path: pathInput.value.trim(),
+              });
+              store.saveSaved({ workspaceId: ws.workspace_id });
+              await store.refreshWorkspaces(ws.workspace_id);
+              await refreshSessions();
+              location.hash = "#/chat";
+              route();
+              m.close(); renderSidebar();
+              toast("工作空间已创建", "success");
+            } catch (e) { toast(String(e.message || e), "error"); }
+          },
+        }, "创建"))),
+    footer: [h("button", { class: "btn", onclick: () => m.close() }, "关闭")],
+  });
+}
+
+async function editWorkspace(workspace, onDone) {
+  const nameInput = h("input", { class: "input", value: workspace.name });
+  const pathInput = h("input", { class: "input", value: workspace.root_path });
+  const browseBtn = h("button", {
+    class: "btn", onclick: async () => {
+      const picked = await pickFolder({
+        title: "修改工作空间文件夹", confirmLabel: "使用此文件夹", initial: pathInput.value,
+      });
+      if (picked) pathInput.value = picked;
+    },
+  }, "浏览…");
+  const m = modal({
+    title: `编辑工作空间：${workspace.name}`,
+    body: h("div", {},
+      h("div", { class: "field" }, h("label", {}, "名称"), nameInput),
+      h("div", { class: "field" },
+        h("label", {}, "根目录"),
+        h("div", { class: "row" }, h("div", { class: "grow" }, pathInput), browseBtn),
+        h("div", { class: "hint" }, "修改后 Agent 的沙箱边界随之变化，重启会话后生效。"))),
     footer: [
-      h("button", { class: "btn", onclick: () => m.close() }, "关闭"),
+      h("button", { class: "btn", onclick: () => m.close() }, "取消"),
       h("button", {
-        class: "btn primary",
-        onclick: async () => {
-          if (!nameInput.value || !pathInput.value) return;
+        class: "btn primary", onclick: async () => {
+          if (!nameInput.value.trim() || !pathInput.value.trim()) { toast("名称与路径必填", "error"); return; }
           try {
-            await api.post("/api/workspaces", { name: nameInput.value, root_path: pathInput.value });
-            await store.refreshWorkspaces();
-            await Promise.all([store.refreshAgents(), store.refreshSessions()]);
+            await api.patch(`/api/workspaces/${workspace.workspace_id}`, {
+              name: nameInput.value.trim(), root_path: pathInput.value.trim(),
+            });
+            await store.refreshWorkspaces(store.state.workspaceId);
             m.close(); renderSidebar();
+            if (onDone) onDone();
+            toast("已保存", "success");
           } catch (e) { toast(String(e.message || e), "error"); }
         },
-      }, "创建"),
+      }, "保存"),
     ],
   });
 }

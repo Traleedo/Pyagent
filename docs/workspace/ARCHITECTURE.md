@@ -1,6 +1,6 @@
 # PyAgent Agent Workspace — 架构设计（Cli 分支）
 
-> 状态：**Phase 1–7 已交付**（Phase 2 `cc63c52`、Phase 3 `aef42a2`、Phase 4 `dec8aa3`、Phase 5+6 `761f792`）。本文档为 Phase 1 产出的设计基线，实现与设计的差异以代码为准；运行说明见 [applications/workspace/README.md](../../applications/workspace/README.md)。
+> 状态：**Phase 1–8 已交付**（Phase 2 `cc63c52`、Phase 3 `aef42a2`、Phase 4 `dec8aa3`、Phase 5+6 `761f792`、Phase 7 `92ade70`、Phase 8 = M10 产品级工具与 Agent 扩充）。本文档为 Phase 1 产出的设计基线，实现与设计的差异以代码为准；运行说明见 [applications/workspace/README.md](../../applications/workspace/README.md)。
 > 交付要点：真实 Runtime 驱动（聊天流式/工具/多 Agent、工作流 9 类节点执行器、MCP 插件热注册）、事件先持久化后推送 + seq 回放、定义快照冻结的实例化、断点恢复。`pyagent/` 零修改。
 
 ---
@@ -283,3 +283,4 @@ tests/
 | 5 | workflow 编译/校验、graph_canvas、workflow_editor、保存/导入/导出 |
 | 6 | 实例化（快照冻结）、WorkflowExecutor、execution_view、参数配置、历史与日志 |
 | 7 | pytest 全套、异常路径、README/文档更新 |
+| 8 | M10 产品级工具与 Agent：核心新增 `python_exec` / `web_fetch` / `web_search`（Tavily·Brave 可配 key，无 key 降级 DuckDuckGo）/ `todo_write`·`todo_read`（会话任务清单 + 右栏面板）/ `apply_patch`（多文件多 hunk 统一 diff，原子生效）/ `ask_user`（运行中提问）/ `task`（临时受限子 agent）；交互枢纽 `services/interaction.py`（SSE 审批卡 + `POST .../respond` + `GET .../pending` 重连恢复）替换危险命令 fail-closed 占位；`agents` 表新增 enable_python/web/tasks/subagents 列（ALTER TABLE 迁移）；6 个中文预置角色模板（`GET /api/agents/presets` + `from-preset` 一键创建）；新内建插件 `python`/`web`/`tasks` 自动播种到既有工作区 |

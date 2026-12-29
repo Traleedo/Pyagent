@@ -38,6 +38,14 @@ export function render(viewEl, ctx) {
   definitionId = ctx.params[0] || null;
   selected = null;
   dirty = false;
+  // module state binds to the previous visit's DOM; a SPA re-entry rebuilds
+  // the host, so the old canvas instance must never survive (otherwise
+  // repaint() renders into a detached tree and nodes stay invisible).
+  canvas = null;
+  graph = { nodes: [], viewport: {} };
+  variables = [];
+  currentName = "";
+  currentDesc = "";
   editorRoot = viewEl;
   build(viewEl);
   load();
@@ -142,6 +150,9 @@ async function load() {
     document.querySelector("#topbar .view-desc").textContent =
       `${definition.name} · v${definition.version}`;
     repaint();
+    // the context panel rendered before the fetch settled — refresh its counts
+    const panel = document.getElementById("context-panel");
+    if (panel) { clear(panel); renderContext(panel, store.state.route); }
     setTimeout(() => canvas && canvas.fitView(), 50);
   } catch (e) { toast(String(e.message || e), "error"); }
 }

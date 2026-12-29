@@ -2,6 +2,9 @@
  *
  * States: pending → running → success | failed | cancelled — driven ONLY by
  * runtime events; there is no simulated progress anywhere.
+ *
+ * ``owner`` marks a call made by a delegated worker / sub-agent: it renders
+ * nested under the delegation card, labelled with who made it.
  */
 
 import { fmtDuration, h, truncate } from "../ui.js";
@@ -14,7 +17,7 @@ const STATUS_LABEL = {
   cancelled: "已取消",
 };
 
-export function toolCallCard({ callId, name, args = {}, handoff = false }) {
+export function toolCallCard({ callId, name, args = {}, handoff = false, owner = null }) {
   let status = "pending";
   let expanded = false;
   let durationMs = null;
@@ -22,19 +25,31 @@ export function toolCallCard({ callId, name, args = {}, handoff = false }) {
   let errorText = "";
 
   const icon = h("span", { class: "tc-icon", html: handoff ? "🤝" : "🔧" });
+  const ownerEl = owner
+    ? h("span", { class: "tc-owner small muted", title: `由协作者/子 agent「${owner}」执行` }, `↳ ${owner} ›`)
+    : null;
   const nameEl = h("span", { class: "tc-name mono" }, name);
   const badgeEl = handoff ? h("span", { class: "badge purple" }, "委派") : null;
   const dotEl = h("span", { class: "status-dot running" });
   const stateEl = h("span", { class: "tc-state" }, STATUS_LABEL[status]);
   const durationEl = h("span", { class: "tc-duration mono muted" }, "");
+  const traceEl = h("span", { class: "tc-trace" }); // a delegation links to its own trace once it ran
   const previewEl = h("div", { class: "tc-preview muted small mono" }, "");
   const bodyEl = h("div", { class: "tc-body", style: { display: "none" } });
 
   const header = h("div", { class: "tc-header", onclick: () => { expanded = !expanded; paint(); } },
-    icon, nameEl, badgeEl, h("span", { class: "grow" }), durationEl, dotEl, stateEl,
+    icon, ownerEl, nameEl, badgeEl, h("span", { class: "grow" }), traceEl, durationEl, dotEl, stateEl,
     h("span", { class: "tc-chevron muted" }, "▾"));
 
-  const el = h("div", { class: "tool-card", dataset: { callId } }, header, previewEl, bodyEl);
+  const el = h("div", { class: `tool-card${owner ? " nested" : ""}`, dataset: { callId } }, header, previewEl, bodyEl);
+
+  function linkTrace(runId, onViewTrace) {
+    if (!runId || typeof onViewTrace !== "function") return;
+    traceEl.replaceChildren(h("button", {
+      class: "btn ghost sm", title: "查看这次委派的 Trace（协作者/子 agent 的 run/step/tool spans）",
+      onclick: (e) => { e.stopPropagation(); onViewTrace(runId); },
+    }, "Trace"));
+  }
 
   function paint() {
     dotEl.className = `status-dot ${status === "success" ? "success" : status}`;
@@ -87,10 +102,11 @@ export function toolCallCard({ callId, name, args = {}, handoff = false }) {
     name,
     get status() { return status; },
     setRunning() { status = "running"; paint(); },
-    setCompleted({ duration = null, result = "" } = {}) {
+    setCompleted({ duration = null, result = "", traceRunId = null, onViewTrace = null } = {}) {
       status = "success";
       durationMs = duration;
       resultText = String(result ?? "");
+      linkTrace(traceRunId, onViewTrace);
       paint();
     },
     setFailed({ error = "", resultStatus = "failed", duration = null } = {}) {

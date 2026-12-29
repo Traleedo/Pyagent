@@ -20,6 +20,44 @@ export function render(viewEl) {
   const grid = h("div", { class: "card-grid", id: "agents-grid" });
   viewEl.append(h("div", { class: "page-pad" }, grid));
   refresh(grid);
+  renderPresetRow(viewEl);
+}
+
+/* ---------------- M10: preset role templates ---------------- */
+
+const PRESET_ICONS = {
+  general_assistant: "💬", coder: "⌨️", researcher: "🔍",
+  reviewer: "🔎", planner: "🧭", supervisor: "🎯",
+};
+
+async function renderPresetRow(viewEl) {
+  let presets = [];
+  try {
+    presets = await api.get("/api/agents/presets");
+  } catch { return; } // presets are optional sugar
+  const row = h("div", { class: "preset-row", style: { margin: "0 0 16px" } },
+    h("div", { class: "ctx-title" }, "从模板创建（M10 预置角色）"),
+    h("div", { class: "row wrap", style: { gap: "8px" } },
+      ...presets.map((p) => h("button", {
+        class: "btn preset-chip", title: p.instructions,
+        onclick: () => createFromPreset(p),
+      }, `${PRESET_ICONS[p.preset_id] || "🤖"} ${p.name}`,
+      h("span", { class: "muted small", style: { marginLeft: "6px" } }, truncate(p.description, 30))))));
+  viewEl.querySelector(".page-pad").prepend(row);
+}
+
+async function createFromPreset(preset) {
+  try {
+    const agent = await api.post(
+      `/api/workspaces/${store.state.workspaceId}/agents/from-preset`,
+      { preset_id: preset.preset_id });
+    await store.refreshAgents();
+    const grid = document.getElementById("agents-grid");
+    if (grid) await refresh(grid);
+    selectedId = agent.agent_id;
+    document.dispatchEvent(new Event("ctx:refresh"));
+    toast(`已从模板创建「${agent.name}」`, "success");
+  } catch (e) { toast(String(e.message || e), "error"); }
 }
 
 async function refresh(grid) {
@@ -33,7 +71,10 @@ async function refresh(grid) {
     return;
   }
   for (const agent of store.state.agents) {
-    grid.append(agentCard(agent, () => { selectedId = agent.agent_id; renderContextPanel(); }));
+    grid.append(agentCard(agent, () => {
+      selectedId = agent.agent_id;
+      document.dispatchEvent(new Event("ctx:refresh"));
+    }));
   }
 }
 
@@ -42,7 +83,11 @@ function agentCard(agent, onSelect) {
     agent.model_id ? h("span", { class: "badge accent" }, agent.model_id) : null,
     agent.enable_file_tools ? h("span", { class: "badge teal" }, "文件工具") : null,
     agent.enable_shell ? h("span", { class: "badge warning" }, "Shell") : null,
+    agent.enable_python ? h("span", { class: "badge teal" }, "Python") : null,
+    agent.enable_web ? h("span", { class: "badge teal" }, "Web") : null,
+    agent.enable_tasks ? h("span", { class: "badge teal" }, "任务清单") : null,
     agent.enable_memory ? h("span", { class: "badge purple" }, "记忆") : null,
+    agent.enable_subagents !== false ? h("span", { class: "badge purple" }, "子agent") : null,
     agent.worker_ids && agent.worker_ids.length
       ? h("span", { class: "badge" }, `${agent.worker_ids.length} 个 worker`) : null,
     agent.tool_names && agent.tool_names.length
@@ -61,6 +106,7 @@ function agentCard(agent, onSelect) {
   h("div", { class: "row wrap mt-8" }, ...badges),
   h("div", { class: "card-meta" },
     h("span", {}, `max_steps: ${agent.max_steps}`),
+    agent.planning_interval ? h("span", {}, `🧭 每${agent.planning_interval}步规划`) : null,
     h("span", {}, fmtTime(agent.updated_at)),
     h("span", { class: "grow" }),
     h("button", {
@@ -106,14 +152,27 @@ async function openEditor(agent) {
     val("instructions"));
   const modelId = h("input", { class: "input", value: val("model_id") || "", placeholder: "留空用环境默认（PYAGENT_MODEL_ID）" });
   const maxSteps = h("input", { class: "input", type: "number", min: 1, max: 200, value: val("max_steps", 40) });
+  const planningInterval = h("input", {
+    class: "input", type: "number", min: 0, max: 20,
+    value: val("planning_interval", 0),
+    title: "每 N 步生成一次事实梳理与计划（聊天中以 🧭 规划步骤 展示）；0 = 关闭",
+  });
 
   const fileTools = h("input", { type: "checkbox", ...(val("enable_file_tools") ? { checked: true } : {}) });
   const shell = h("input", { type: "checkbox", ...(val("enable_shell") ? { checked: true } : {}) });
   const memory = h("input", { type: "checkbox", ...(val("enable_memory") ? { checked: true } : {}) });
+  const python = h("input", { type: "checkbox", ...(val("enable_python") ? { checked: true } : {}) });
+  const web = h("input", { type: "checkbox", ...(val("enable_web") ? { checked: true } : {}) });
+  const tasks = h("input", { type: "checkbox", ...(val("enable_tasks") ? { checked: true } : {}) });
+  const subagents = h("input", { type: "checkbox", ...(val("enable_subagents") === false ? {} : { checked: true }) });
 
-  // plugin tool binding: checkbox per catalog tool (builtin checkbox unions in automatically)
+  // capability-mapped names are covered by the checkboxes above; only truly
+  // plugin-specific tools (MCP etc.) stay in the per-tool binding list.
+  const CAPABILITY_TOOLS = ["shell", "read_file", "write_file", "edit_file", "list_dir",
+    "glob", "grep", "apply_patch", "memory_add", "memory_search", "memory_forget",
+    "python_exec", "web_fetch", "web_search", "todo_write", "todo_read"];
   const toolChecks = catalog
-    .filter((t) => !["shell"].includes(t.name)) // shell handled by the capability checkbox
+    .filter((t) => !CAPABILITY_TOOLS.includes(t.name))
     .map((t) => {
       const box = h("input", { type: "checkbox", ...(bound.has(t.name) ? { checked: true } : {}) });
       box.dataset.toolName = t.name;
@@ -141,12 +200,19 @@ async function openEditor(agent) {
       h("div", { class: "hint" }, "将注入 system prompt（Runtime: instructions → prompt_templates）")),
     h("div", { class: "row" },
       h("div", { class: "field grow" }, h("label", {}, "模型"), modelId),
-      h("div", { class: "field", style: { width: "110px" } }, h("label", {}, "max_steps"), maxSteps)),
+      h("div", { class: "field", style: { width: "110px" } }, h("label", {}, "max_steps"), maxSteps),
+      h("div", { class: "field", style: { width: "120px" } },
+        h("label", {}, "规划间隔（步）"), planningInterval,
+        h("div", { class: "hint" }, "0 = 关闭；开启后每 N 步展示 🧭 规划"))),
     h("div", { class: "field" },
       h("label", {}, "能力（映射到内置插件工具）"),
-      h("label", { class: "checkbox-row" }, fileTools, "文件工具（workspace 沙箱内 read/write/edit/glob/grep）"),
-      h("label", { class: "checkbox-row" }, shell, "Shell 工具（危险命令 fail-closed：默认拒绝并反馈给模型）"),
-      h("label", { class: "checkbox-row" }, memory, "长期记忆（MemoryStore 注入 + 自动提取）")),
+      h("label", { class: "checkbox-row" }, fileTools, "文件工具（read/write/edit/glob/grep + apply_patch 统一 diff）"),
+      h("label", { class: "checkbox-row" }, shell, "Shell 工具（危险命令弹出审批卡，超时默认拒绝）"),
+      h("label", { class: "checkbox-row" }, python, "Python 执行（python_exec 隔离解释器；危险代码需审批）"),
+      h("label", { class: "checkbox-row" }, web, "Web 工具（web_fetch 网页抓取 / web_search 搜索）"),
+      h("label", { class: "checkbox-row" }, tasks, "任务清单（todo_write / todo_read，聊天页右栏可视化）"),
+      h("label", { class: "checkbox-row" }, memory, "长期记忆（MemoryStore 注入 + 自动提取）"),
+      h("label", { class: "checkbox-row" }, subagents, "子 agent 委派（task 工具：临时派生受限子 agent）")),
     h("div", { class: "field" },
       h("label", {}, "插件工具绑定"),
       toolChecks.length ? h("div", {}, ...toolChecks)
@@ -175,9 +241,14 @@ async function openEditor(agent) {
             instructions: instructions.value,
             model_id: modelId.value.trim() || null,
             max_steps: parseInt(maxSteps.value, 10) || 40,
+            planning_interval: parseInt(planningInterval.value, 10) || 0,
             enable_file_tools: fileTools.checked,
             enable_shell: shell.checked,
             enable_memory: memory.checked,
+            enable_python: python.checked,
+            enable_web: web.checked,
+            enable_tasks: tasks.checked,
+            enable_subagents: subagents.checked,
             tool_names: toolNames,
             worker_ids: workerIds,
           };
@@ -219,6 +290,10 @@ export function renderContext(panelEl) {
         h("div", { class: "mt-8 row wrap" },
           agent.enable_file_tools ? h("span", { class: "badge teal" }, "文件工具") : null,
           agent.enable_shell ? h("span", { class: "badge warning" }, "Shell") : null,
-          agent.enable_memory ? h("span", { class: "badge purple" }, "记忆") : null))));
+          agent.enable_python ? h("span", { class: "badge teal" }, "Python") : null,
+          agent.enable_web ? h("span", { class: "badge teal" }, "Web") : null,
+          agent.enable_tasks ? h("span", { class: "badge teal" }, "任务清单") : null,
+          agent.enable_memory ? h("span", { class: "badge purple" }, "记忆") : null,
+          agent.enable_subagents !== false ? h("span", { class: "badge purple" }, "子agent") : null))));
   }
 }

@@ -87,9 +87,14 @@ class WorkspaceStore:
                     max_steps    INTEGER NOT NULL DEFAULT 40,
                     tool_names_json TEXT NOT NULL DEFAULT '[]',
                     worker_ids_json TEXT NOT NULL DEFAULT '[]',
-                    enable_file_tools INTEGER NOT NULL DEFAULT 0,
+                    enable_file_tools INTEGER NOT NULL DEFAULT 1,
                     enable_shell      INTEGER NOT NULL DEFAULT 1,
                     enable_memory     INTEGER NOT NULL DEFAULT 0,
+                    enable_python     INTEGER NOT NULL DEFAULT 1,
+                    enable_web        INTEGER NOT NULL DEFAULT 1,
+                    enable_tasks      INTEGER NOT NULL DEFAULT 1,
+                    enable_subagents  INTEGER NOT NULL DEFAULT 1,
+                    planning_interval INTEGER NOT NULL DEFAULT 4,
                     config_json   TEXT NOT NULL DEFAULT '{}',
                     created_at   REAL NOT NULL,
                     updated_at   REAL NOT NULL
@@ -205,7 +210,66 @@ class WorkspaceStore:
                 """
             )
             self.conn.commit()
+            self._migrate()
             self.is_setup = True
+
+    #: Columns added after the initial schema: added to existing databases
+    #: with their DEFAULT so old rows keep their previous behavior (new tool
+    #: families off; subagent delegation on).
+    _MIGRATION_COLUMNS: list[tuple[str, str, str]] = [
+        ("agents", "enable_python", "INTEGER NOT NULL DEFAULT 0"),
+        ("agents", "enable_web", "INTEGER NOT NULL DEFAULT 0"),
+        ("agents", "enable_tasks", "INTEGER NOT NULL DEFAULT 0"),
+        ("agents", "enable_subagents", "INTEGER NOT NULL DEFAULT 1"),
+        ("agents", "planning_interval", "INTEGER NOT NULL DEFAULT 0"),
+    ]
+
+    def _migrate(self) -> None:
+        for table, column, decl in self._MIGRATION_COLUMNS:
+            existing = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            if column not in existing:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+        self._migrate_agent_full_defaults()
+        self.conn.commit()
+
+    #: M10.2 "product-grade by default": upgrade EVERY existing agent row to
+    #: the full capability set (file tools / python / web / tasks / subagents,
+    #: planning every 4 steps). One-shot, guarded by app_settings so a user's
+    #: LATER manual opt-outs are never overwritten by a restart.
+    _FULL_DEFAULTS_KEY = "agent_full_defaults_v1"
+
+    def _migrate_agent_full_defaults(self) -> None:
+        done = self.conn.execute(
+            "SELECT value_json FROM app_settings WHERE key=?", (self._FULL_DEFAULTS_KEY,)
+        ).fetchone()
+        if done is None:
+            self.conn.execute(
+                """
+                UPDATE agents SET
+                    enable_file_tools = 1,
+                    enable_python     = 1,
+                    enable_web        = 1,
+                    enable_tasks      = 1,
+                    enable_subagents  = 1,
+                    planning_interval = CASE WHEN planning_interval = 0 THEN 4 ELSE planning_interval END
+                """
+            )
+            self.conn.execute(
+                "INSERT INTO app_settings(key, value_json, updated_at) VALUES(?,?,?)",
+                (self._FULL_DEFAULTS_KEY, '{"upgraded": "full capability defaults"}', _now()),
+            )
+        # v2: shell was missed by v1 (its 0s looked like deliberate opt-outs,
+        # but they were artifacts of the old seed/preset defaults — the user's
+        # FastAPI run hit exactly this: every shell call denied at ~20ms).
+        shell_done = self.conn.execute(
+            "SELECT value_json FROM app_settings WHERE key='agent_shell_enable_v2'"
+        ).fetchone()
+        if shell_done is None:
+            self.conn.execute("UPDATE agents SET enable_shell = 1")
+            self.conn.execute(
+                "INSERT INTO app_settings(key, value_json, updated_at) VALUES(?,?,?)",
+                ("agent_shell_enable_v2", '{"upgraded": "enable_shell=1 for all agents"}', _now()),
+            )
 
     def close(self) -> None:
         with self.lock:
@@ -315,9 +379,14 @@ class WorkspaceStore:
         max_steps: int = 40,
         tool_names: list[str] | None = None,
         worker_ids: list[str] | None = None,
-        enable_file_tools: bool = False,
+        enable_file_tools: bool = True,
         enable_shell: bool = True,
         enable_memory: bool = False,
+        enable_python: bool = True,
+        enable_web: bool = True,
+        enable_tasks: bool = True,
+        enable_subagents: bool = True,
+        planning_interval: int = 4,
         config: dict | None = None,
     ) -> dict:
         now = _now()
@@ -326,12 +395,15 @@ class WorkspaceStore:
             self.conn.execute(
                 "INSERT INTO agents(agent_id, workspace_id, name, description, instructions,"
                 " model_id, max_steps, tool_names_json, worker_ids_json, enable_file_tools,"
-                " enable_shell, enable_memory, config_json, created_at, updated_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " enable_shell, enable_memory, enable_python, enable_web, enable_tasks,"
+                " enable_subagents, planning_interval, config_json, created_at, updated_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     agent_id, workspace_id, name, description, instructions, model_id,
                     int(max_steps), _dumps(tool_names or []), _dumps(worker_ids or []),
                     int(enable_file_tools), int(enable_shell), int(enable_memory),
+                    int(enable_python), int(enable_web), int(enable_tasks),
+                    int(enable_subagents), int(planning_interval),
                     _dumps(config or {}), now, now,
                 ),
             )
@@ -359,8 +431,15 @@ class WorkspaceStore:
             "model_id": "model_id", "max_steps": "max_steps",
             "tool_names": "tool_names_json", "worker_ids": "worker_ids_json",
             "enable_file_tools": "enable_file_tools", "enable_shell": "enable_shell",
-            "enable_memory": "enable_memory", "config": "config_json",
+            "enable_memory": "enable_memory", "enable_python": "enable_python",
+            "enable_web": "enable_web", "enable_tasks": "enable_tasks",
+            "enable_subagents": "enable_subagents", "config": "config_json",
+            "planning_interval": "planning_interval",
         }
+        _BOOL_FIELDS = (
+            "enable_file_tools", "enable_shell", "enable_memory", "enable_python",
+            "enable_web", "enable_tasks", "enable_subagents",
+        )
         with self.lock:
             current = self._row(self.conn.execute("SELECT * FROM agents WHERE agent_id=?", (agent_id,)))
             if current is None:
@@ -372,7 +451,7 @@ class WorkspaceStore:
                 value = fields[key]
                 if key in self._AGENT_JSON_FIELDS:
                     value = _dumps(value)
-                elif key in ("enable_file_tools", "enable_shell", "enable_memory", "max_steps"):
+                elif key in (*_BOOL_FIELDS, "max_steps", "planning_interval"):
                     value = int(value)
                 updates.append(f"{column}=?")
                 params.append(value)

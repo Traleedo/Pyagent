@@ -120,3 +120,35 @@ def list_tool_logs(workspace_id: str, request: Request, limit: int = 100,
     return request.app.state.store.list_tool_logs(
         workspace_id, limit=limit, session_id=session_id
     )
+
+
+@router.get("/workspaces/{workspace_id}/mcp-catalog")
+def get_mcp_catalog(workspace_id: str, request: Request):
+    """The verified MCP server catalog + category agent definitions (data
+    only — seeding is a separate explicit action)."""
+    from ..services.mcp_catalog import AGENT_CATEGORIES, CATALOG
+
+    if request.app.state.store.get_workspace(workspace_id) is None:
+        raise HTTPException(404, "workspace not found")
+    return {"servers": CATALOG, "agent_categories": AGENT_CATEGORIES}
+
+
+@router.post("/workspaces/{workspace_id}/mcp-catalog/seed", status_code=200)
+def seed_mcp_catalog(workspace_id: str, request: Request):
+    """Register every verified catalog server as MCP plugins, connect them,
+    and create one agent per category bound to the connected tools.
+
+    Idempotent: existing plugin/agent rows are left alone; connections are
+    re-established only when the live transport is missing. Connection
+    failures do NOT roll back — the row keeps its error status (Plugins page
+    shows it) and the summary reports it honestly."""
+    store = request.app.state.store
+    workspace = store.get_workspace(workspace_id)
+    if workspace is None:
+        raise HTTPException(404, "workspace not found")
+    from ..services.mcp_catalog import seed_mcp_workspace
+
+    summary = seed_mcp_workspace(
+        store, request.app.state.plugin_service, workspace_id, workspace["root_path"])
+    summary["connect_failed_count"] = len(summary["connect_failed"])
+    return summary
