@@ -8,7 +8,7 @@ from .memory import (
     SystemPromptStep,
     TaskStep,
 )
-from .store import MemoryEntry, MemoryStore, SCOPE_PROJECT, SCOPE_SESSION
+from .store import Embedder, MemoryEntry, MemoryStore, SCOPE_PROJECT, SCOPE_SESSION
 from .tools import (
     MemoryAddTool,
     MemoryForgetTool,
@@ -27,6 +27,7 @@ __all__ = [
     "CallbackRegistry",
     "MemoryStore",
     "MemoryEntry",
+    "Embedder",
     "SCOPE_PROJECT",
     "SCOPE_SESSION",
     "MemoryAddTool",

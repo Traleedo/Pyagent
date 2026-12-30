@@ -18,6 +18,8 @@ from applications.workspace.events import (
     MESSAGE_COMPLETED,
     MESSAGE_DELTA,
     MESSAGE_STARTED,
+    REFLECTION,
+    REPORT,
     RUN_COMPLETED,
     RUN_FAILED,
     RUN_INTERRUPTED,
@@ -866,3 +868,42 @@ def test_task_subagent_runs_in_its_own_checkpoint_namespace(env):
     task_done = next(e for e in events if e.event == TOOL_COMPLETED and e.data["tool_name"] == "task")
     assert task_done.data["delegation_run_id"] == child["run_id"]
     assert "根目录已报告" in task_done.data["result_preview"]
+
+
+def test_reflection_and_report_events(env):
+    """StepPolicy 反思/汇报步骤 → reflection / progress_report 事件（GUI 卡片数据源）。"""
+    from pyagent.runtime.agents import StepPolicy
+
+    service, _ = env["make_chat_service"]([
+        {"tools": [("echo", {"text": "a"})]},                          # r1
+        {"tools": [("boom", {})]},                                     # r2 出错 → 反思触发
+        {"final": '{"on_track": true, "issues": ["boom failed"], "verify_needed": false,'
+                  ' "verify_actions": [], "need_replan": false}'},      # r3 反思（元调用）
+        {"tools": [("echo", {"text": "b"})]},                          # r3 动作
+        {"final": "进度：两步完成，一次报错已恢复"},                        # r4 汇报（元调用）
+        {"final": "全部完成"},                                          # r4 草稿 → 交卷反弹
+        {"final": '{"on_track": true, "issues": [], "verify_needed": false,'
+                  ' "verify_actions": [], "need_replan": false}'},      # r5 反思（元调用）
+        {"final": "全部完成"},                                          # r5 最终答案
+    ])
+    factory = service.agent_factory
+    inner = factory._build
+
+    def patched(agent_row, workspace_row, depth=0, session_id=None):
+        agent = inner(agent_row, workspace_row, depth, session_id=session_id)
+        agent.policy = StepPolicy(reflect=True, reflect_on_errors=1, report_interval=3)
+        return agent
+
+    factory._build = patched
+    session_id = env["session"]["session_id"]
+    service.chat(session_id, "触发反思与汇报")
+    events = collect_events(env["broker"], session_id)
+
+    names = [e.event for e in events]
+    assert REFLECTION in names and REPORT in names
+    report = next(e for e in events if e.event == REPORT)
+    assert "进度" in report.data["report"]
+    reflections = [e for e in events if e.event == REFLECTION]
+    assert len(reflections) == 2
+    assert reflections[0].data["reflection"]["on_track"] is True
+    assert names[-1] == STREAM_CLOSED

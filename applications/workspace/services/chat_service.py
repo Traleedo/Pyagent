@@ -11,6 +11,8 @@ Yield → event mapping (see MultiStepAgent._run_stream / ToolCallingAgent):
                               managed worker)
     ToolOutput             → tool_completed / agent_handoff_completed
     PlanningStep           → planning_step
+    ReflectionStep         → reflection (structured self-check from StepPolicy)
+    ReportStep             → progress_report (user-facing update, never in context)
     ActionStep             → step_completed (error field when the step failed;
                               tool errors surface as step errors in the runtime,
                               so pending calls are marked failed with it)
@@ -39,6 +41,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from pyagent.memory.memory import FinalAnswerStep, TaskStep  # noqa: F401 (FinalAnswerStep: yield type)
+from pyagent.memory.memory import ReflectionStep, ReportStep
 from pyagent.model.schema import ChatMessageStreamDelta
 from pyagent.runtime.agents import ActionOutput, ActionStep, PlanningStep, ToolCall, ToolOutput
 
@@ -51,6 +54,8 @@ from ..events import (
     MESSAGE_DELTA,
     MESSAGE_STARTED,
     PLANNING_STEP,
+    REFLECTION,
+    REPORT,
     RUN_COMPLETED,
     RUN_FAILED,
     RUN_STARTED,
@@ -709,6 +714,19 @@ class ChatService:
             self._publish(session_id, Event(event=PLANNING_STEP, session_id=session_id, data={
                 "plan": (getattr(element, "plan", "") or "")[:1000],
                 "token_usage": usage,
+            }))
+        elif isinstance(element, ReflectionStep):
+            state.close_row()
+            usage = element.token_usage.dict() if element.token_usage else None
+            reflection = (element.reflection if isinstance(element.reflection, dict)
+                          else {"note": str(element.reflection)[:400]})
+            self._publish(session_id, Event(event=REFLECTION, session_id=session_id, data={
+                "reflection": reflection, "token_usage": usage,
+            }))
+        elif isinstance(element, ReportStep):
+            state.close_row()
+            self._publish(session_id, Event(event=REPORT, session_id=session_id, data={
+                "report": element.report,
             }))
         elif isinstance(element, ActionStep):
             state.close_row()

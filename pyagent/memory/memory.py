@@ -167,6 +167,59 @@ class PlanningStep(MemoryStep):
 
 
 @dataclass
+class ReflectionStep(MemoryStep):
+    model_input_messages: list[ChatMessage]
+    model_output_message: ChatMessage
+    reflection: dict | str
+    timing: Timing
+    token_usage: TokenUsage | None = None
+
+    def dict(self):
+        return {
+            "model_input_messages": [
+                make_json_serializable(msg.dict()) for msg in self.model_input_messages
+            ],
+            "model_output_message": make_json_serializable(self.model_output_message.dict()),
+            "reflection": make_json_serializable(self.reflection),
+            "timing": self.timing.dict(),
+            "token_usage": asdict(self.token_usage) if self.token_usage else None,
+        }
+
+    def to_messages(self, summary_mode: bool = False) -> list[ChatMessage]:
+        if summary_mode:
+            return []
+        r = self.reflection
+        if isinstance(r, dict):
+            text = f"[Reflection] on_track={r.get('on_track')} issues={r.get('issues')}"
+            if r.get("verify_actions"):
+                text += f"; suggested checks: {r['verify_actions']}"
+            if r.get("need_replan"):
+                text += "; the plan needs to be revised"
+        else:
+            text = f"[Reflection] {r}"
+        return [ChatMessage(role=MessageRole.ASSISTANT, content=[{"type": "text", "text": text}])]
+
+
+@dataclass
+class ReportStep(MemoryStep):
+    report: str
+    timing: Timing
+    token_usage: TokenUsage | None = None
+
+    def dict(self):
+        return {
+            "report": self.report,
+            "timing": self.timing.dict(),
+            "token_usage": asdict(self.token_usage) if self.token_usage else None,
+        }
+
+    def to_messages(self, summary_mode: bool = False) -> list[ChatMessage]:
+        # User-facing only: it reaches the host through the event stream /
+        # reporter transport and never re-enters the model context.
+        return []
+
+
+@dataclass
 class TaskStep(MemoryStep):
     task: str
     task_images: list["PIL.Image.Image"] | None = None
@@ -208,7 +261,7 @@ class AgentMemory:
 
     def __init__(self, system_prompt: str):
         self.system_prompt: SystemPromptStep = SystemPromptStep(system_prompt=system_prompt)
-        self.steps: list[TaskStep | ActionStep | PlanningStep] = []
+        self.steps: list[TaskStep | ActionStep | PlanningStep | ReflectionStep | ReportStep] = []
 
     def reset(self):
         """Reset the agent's memory, clearing all steps and keeping the system prompt."""
